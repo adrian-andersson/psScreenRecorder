@@ -224,7 +224,21 @@ foreach($moduleName in $wanted)
 if($fromFile.Count)
 {
     Write-Verbose "Installing from $($DependencyFile): $($fromFile.Keys -join ', ')"
-    Install-PSResource -RequiredResource $fromFile -TrustRepository -AcceptLicense -Quiet -ErrorAction Stop
+    try{
+        Install-PSResource -RequiredResource $fromFile -TrustRepository -AcceptLicense -Quiet -ErrorAction Stop
+    }catch{
+        #A range installs only stable versions without prerelease = 'true', so one with no stable version in it fails
+        $hint = foreach($moduleName in $fromFile.Keys)
+        {
+            $entry = $fromFile[$moduleName]
+            if("$($entry.prerelease)" -ne 'true' -and "$($entry.version)" -match '-' -and "$($entry.version)" -match '[\[\(,]')
+            {
+                "$moduleName's range $($entry.version) names a prerelease, but PSResourceGet installs only stable versions from a range unless it has prerelease = 'true'. Add that to $moduleName in $DependencyFile, or pin the prerelease alone, such as '$(([regex]::Match("$($entry.version)", '[^\[\(,\s]+-[^\]\),\s]+')).Value)'"
+            }
+        }
+        if($hint){ throw "$($_.Exception.Message) $($hint -join ' ')" }
+        throw
+    }
 }
 foreach($moduleName in $fromGallery)
 {

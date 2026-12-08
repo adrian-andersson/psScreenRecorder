@@ -9,8 +9,10 @@
         function scripts.
 
         Test discovery:
-          - source\functions and source\private are always discovered (the test-alongside-function
-            convention - put a function's tests next to it).
+          - source\functions, source\public and source\private are always discovered (the
+            test-alongside-function convention - put a function's tests next to it), and so are
+            source\classes, source\enums and source\validationClasses, where New-MFFunction puts a
+            type's tests beside it.
           - If a root-level 'tests' folder exists (matched case-insensitively), it is ALSO
             discovered. This is an optional home for integration tests, or for anyone who prefers
             a separate tests folder.
@@ -20,8 +22,8 @@
         Code coverage:
           - Measured against source\functions and source\private (the project's PowerShell logic).
             Deliberately excluded: classes, enums, validationClasses (Pester class coverage is
-            unreliable) and bin, lib, resource (binaries and templates, not logic). The 'tests'
-            folder is never added to coverage.
+            unreliable, so their tests run but aren't measured) and bin, lib, resource (binaries
+            and templates, not logic). The 'tests' folder is never added to coverage.
           - .Tests.ps1 and .Skip.ps1 files are always excluded from coverage measurement.
           - Additional filenames can be excluded via the ExcludeFromCoverage parameter.
           - Pass -SkipCodeCoverage to disable coverage entirely. Required on Constrained
@@ -94,11 +96,12 @@ if(-not $root)
 }
 
 Write-Verbose "Project root: $root"
-$functionsPath = Join-Path $root 'source' 'functions'
+#Exported functions can be in source/functions, source/public or both
+$functionsPaths = @('functions','public' | ForEach-Object { Join-Path $root 'source' $_ } | Where-Object { Test-Path $_ })
 
-if(!(Test-Path $functionsPath))
+if($functionsPaths.Count -eq 0)
 {
-    throw "Functions folder not found at: $functionsPath"
+    throw "No source/functions or source/public folder found under: $root"
 }
 
 $privatePath = Join-Path $root 'source' 'private'
@@ -111,11 +114,19 @@ if($TestPath)
 }
 else
 {
-    $runPaths = @($functionsPath)
+    $runPaths = @($functionsPaths)
     # source\private is always discovered too, so private tests can live alongside their function
     if(Test-Path $privatePath)
     {
         $runPaths += $privatePath
+    }
+    # The types' folders, where New-MFFunction puts a class, enum or validation attribute's tests beside it.
+    # Matched case-insensitively, so a folder named differently on Linux is still found
+    $typeFolders = @(Get-ChildItem -LiteralPath (Join-Path $root 'source') -Directory -ErrorAction SilentlyContinue | Where-Object { $_.Name -in 'classes','enums','validationClasses' })
+    foreach($typeFolder in $typeFolders)
+    {
+        Write-Verbose "Types folder found at: $($typeFolder.FullName) - adding to discovery"
+        $runPaths += $typeFolder.FullName
     }
     # Case-insensitive probe for a root-level 'tests' folder (cross-platform safe)
     $testsFolder = Get-ChildItem -LiteralPath $root -Directory -ErrorAction SilentlyContinue | Where-Object { $_.Name -ieq 'tests' } | Select-Object -First 1
@@ -141,7 +152,7 @@ else
 {
     # Coverage spans source\functions and source\private (the project's PowerShell logic). Classes,
     # enums, validationClasses, bin, lib and resource are deliberately excluded - see header notes.
-    $coverageFolders = @($functionsPath)
+    $coverageFolders = @($functionsPaths)
     if(Test-Path $privatePath){ $coverageFolders += $privatePath }
     $coveragePaths = (Get-ChildItem $coverageFolders -Filter '*.ps1' -Recurse).Where{
         $_.Name -notmatch '\.Tests\.ps1$' -and

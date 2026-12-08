@@ -15,7 +15,7 @@ on:
           - 'Next Prerelease (x.y.z-prevN -> prevN+1, or starts a patch series from stable)'
           - 'New Prerelease Series: minor (x.y.z -> x.Y.0-prev001)'
           - 'New Prerelease Series: major (x.y.z -> X.0.0-prev001)'
-          - 'Promote to Stable (x.y.z-prevN -> x.y.z)'
+          - 'Promote to Stable (rebuilds the last prerelease''s commit as x.y.z)'
           #To release a stable version without a prerelease series first, uncomment these. Needs ModuleForge 1.4.1 or newer
           #- 'Stable Release: patch (x.y.z -> x.y.Z)'
           #- 'Stable Release: minor (x.y.z -> x.Y.0)'
@@ -33,6 +33,11 @@ on:
         description: 'Advanced: add the branch and commit this was built from to the package metadata'
         required: false
         default: true
+        type: boolean
+      allow_unreleased_changes:
+        description: 'Advanced: let Promote to Stable release commits made since the last prerelease, which no prerelease has tested'
+        required: false
+        default: false
         type: boolean
       dry_run:
         description: 'Advanced: dry run. Work out the version and build, but do not tag, release or publish'
@@ -69,55 +74,34 @@ jobs:
       - name: Check Pester Test Workflow status
         shell: pwsh
         env:
-          REPO_URI: ${{ github.repository }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           $VerbosePreference = 'Continue'
           $workflow = 'pesterTest.yml'
-          $Owner = "$env:GITHUB_REPOSITORY_OWNER"
-          $Repo = "$env:GITHUB_REPOSITORY"
-          write-verbose "Owner: $owner"
-          write-verbose "Repo: $repo"
-          $repositoryUri = "https://github.com/$($env:REPO_URI)"
-          $apiUri = "https://api.github.com/repos/$Repo/actions/workflows/$Workflow/runs?per_page=2&status=completed"
-          write-verbose "apiUri: $apiUri"
-          $token = $env:GITHUB_TOKEN
           $headers = @{
-            Authorization = "token $token"
+            Authorization = "token $env:GITHUB_TOKEN"
             Accept = 'application/vnd.github.v3+json'
           }
-          $WorkflowRuns = Invoke-RestMethod -Uri $apiUri -Headers $Headers -ve
-          $LatestRun = $WorkflowRuns.workflow_runs | Select-Object -First 1
-          if(!$latestRun){throw "❌ No $($workflow) workflows found"}
-          write-verbose "LatestPesterRun Status: $($LatestRun.conclusion) LatestRun SHA: $($LatestRun.head_sha)"
-          if($latestRun.conclusion -ne 'success'){
-            throw "❌ The most recent Pester Test failed. Fix the issues before proceeding."
-          }
-          $LatestTestSHA = $LatestRun.head_sha
-          $gitLog = git log --pretty=format:"%H - %s" -n 2
-          #write-verbose "Git Log:`n$($gitLog|out-string)"
-          $split = $gitLog[0].split(' - ')
-          $lastSha = $split[0]
-          $message = $split[1]
-          write-verbose "Last Commit SHA: $lastSha"
-          if($lastSha -eq $LatestTestSHA)
+          #The commit being released, and for a merge, the pull request's last commit, which is what Pester ran on.
+          #Looked up by commit, so a Pester run on another branch or pull request doesn't count, for or against
+          $head = git rev-parse HEAD
+          $parents = @((git rev-list --parents -n 1 HEAD) -split ' ' | Select-Object -Skip 1)
+          $candidates = @($head) + @(if($parents.Count -gt 1){ $parents[1] })
+          foreach($sha in $candidates)
           {
-            write-host '✅ Pester Test validation passed! Matched last commit'
-          }elseIf($message -like 'Merge pull request*'){
-            write-verbose 'Last commit was a merge. Checking previous commit'
-            $split2 = $gitLog[1].split(' - ')
-            $prSha = $split2[0]
-            $prMessage = $split2[1]
-            write-verbose "Last PR SHA: $prSha"
-            if($prSha -eq $LatestTestSHA)
+            $apiUri = "https://api.github.com/repos/$env:GITHUB_REPOSITORY/actions/workflows/$workflow/runs?head_sha=$sha&status=completed&per_page=20"
+            write-verbose "apiUri: $apiUri"
+            $run = (Invoke-RestMethod -Uri $apiUri -Headers $headers).workflow_runs | Sort-Object -Property created_at -Descending | Select-Object -First 1
+            if(!$run){ continue }
+            write-verbose "Latest Pester run on $sha`: $($run.conclusion), $($run.html_url)"
+            if($run.conclusion -ne 'success')
             {
-              write-host '✅ Pester Test validation passed! Matched PR Test Commit'
-            }else{
-              throw "❌ The most recent Pester Test failed. Fix the issues before proceeding."
+              throw "❌ The latest Pester run on $sha didn't pass: $($run.html_url). Fix the issues before releasing"
             }
-          }else{
-            throw "❌ No match on PR or primary commit with last Pester Test. Please check pester and try again!"
+            write-host "✅ Pester passed on $sha$(if($sha -ne $head){ ', the last commit of the pull request merged' }): $($run.html_url)"
+            return
           }
+          throw "❌ No finished Pester run for $head$(if($candidates.Count -gt 1){ ", or $($candidates[1]), the last commit of the pull request merged" }). Run Pester on it, from a pull request or by hand, before releasing"
 
       - name: Install dependencies #Install the modules we need for the build, from BuildDependencies.psd1 unless asked otherwise
         shell: pwsh
@@ -148,13 +132,17 @@ jobs:
         env:
           RELEASE: ${{ inputs.release }}
           DRY_RUN: ${{ inputs.dry_run }}
+          ALLOW_UNRELEASED_CHANGES: ${{ inputs.allow_unreleased_changes }}
           RUN_ATTEMPT: ${{ github.run_attempt }}
         run: |
           $VerbosePreference = 'Continue'
           import-module ModuleForge -RequiredVersion $env:MODULEFORGE_VERSION
           #A rerun of a run that already tagged this commit should finish that version, not make another.
           #Drop the local tag so the version and changelog are worked out as they were. The tag step puts it back
-          $existingTag = if([int]$env:RUN_ATTEMPT -gt 1){ git tag --points-at HEAD | Where-Object { $_ -match '^v\d+\.\d+\.\d+' } | Select-Object -First 1 }
+          #Only tags that are semantic versions exactly count, from semver.org with an optional leading v, as ModuleForge reads them.
+          #Others, such as v1.5, 01.2.3 or a .NET four-part v1.2.3.4, are left out
+          $semverTag = '^v?(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(-(0|[1-9]\d*|\d*[a-zA-Z-][0-9a-zA-Z-]*)(\.(0|[1-9]\d*|\d*[a-zA-Z-][0-9a-zA-Z-]*))*)?(\+[0-9a-zA-Z-]+(\.[0-9a-zA-Z-]+)*)?\z'
+          $existingTag = if([int]$env:RUN_ATTEMPT -gt 1){ git tag --points-at HEAD | Where-Object { $_ -cmatch $semverTag } | Select-Object -First 1 }
           if($existingTag)
           {
             write-verbose "Rerun of a run that tagged this commit as $existingTag. Finishing that version"
@@ -173,27 +161,50 @@ jobs:
             write-verbose "Version Release Type: $releaseType"
             $versionType = if($choice -match '\b(major|minor|patch)\b'){ $Matches[1].ToLower() }else{ 'none' }
             write-verbose "Version Increment Type: $versionType"
-            if($releaseType -eq 'stable' -and $versionType -eq 'none' -and !([semver]$latest).PreReleaseLabel)
+            #A project's first release starts at the startVersion in moduleForgeConfig.xml, or 1 for a config without one:
+            #X.0.0-prev001, or X.0.0 for a Stable Release, whatever the increment
+            $firstRelease = !@(git tag --list | Where-Object { $_ -cmatch $semverTag }).Count
+            if($firstRelease)
             {
-              throw "❌ v$latest is already stable, so there is no prerelease to promote. Run Next Prerelease or start a New Prerelease Series first. To release a stable version without a prerelease series, uncomment the Stable Release options in .github/workflows/buildandrelease.yml"
-            }
-            $nextVerSplat = @{
-              version = $latest #The current version
-            }
-            if($versionType -eq 'none'){
-              write-verbose 'Bumping current version'
+              if($choice -match '^Promote to Stable'){ throw "❌ There's no release yet, so there's no prerelease to promote. Run Next Prerelease or New Prerelease Series first" }
+              $projectConfig = Import-Clixml -Path ./moduleForgeConfig.xml
+              $startVersion = if($null -ne $projectConfig.startVersion){ [int]$projectConfig.startVersion }else{ 1 }
+              $nextVersion = if($releaseType -eq 'prerelease'){ [semver]"$startVersion.0.0-prev001" }else{ [semver]"$startVersion.0.0" }
+              write-verbose "No version tag yet, so this is the first release, starting at major version $startVersion"
+              $latest = $null
             }else{
-              write-verbose "Changing $versionType version"
-              $nextVerSplat.increment = $versionType
+              if($releaseType -eq 'stable' -and $versionType -eq 'none' -and !([semver]$latest).PreReleaseLabel)
+              {
+                throw "❌ v$latest is already stable, so there is no prerelease to promote. Run Next Prerelease or start a New Prerelease Series first. To release a stable version without a prerelease series, uncomment the Stable Release options in .github/workflows/buildandrelease.yml"
+              }
+              $nextVerSplat = @{
+                version = $latest #The current version
+              }
+              if($versionType -eq 'none'){
+                write-verbose 'Bumping current version'
+              }else{
+                write-verbose "Changing $versionType version"
+                $nextVerSplat.increment = $versionType
+              }
+              if($releaseType -eq 'prerelease'){
+                write-verbose 'Adding PreRelease Tag'
+                $nextVerSplat.prerelease = $true
+              }else{
+                write-verbose 'Stable Release'
+                $nextVerSplat.stablerelease = $true
+              }
+              $nextVersion = get-mfNextSemver @nextVerSplat
+              #Promote to Stable rebuilds the commit of the prerelease it promotes. A commit since then no prerelease has tested
+              if($choice -match '^Promote to Stable')
+              {
+                $promotedTag = @(git tag --list | Where-Object { $_ -cmatch $semverTag -and ($_ -replace '^v', '') -eq "$latest" })[0]
+                $unreleased = @(git log --format='%h %s' "$promotedTag..HEAD")
+                if($unreleased.Count -and $env:ALLOW_UNRELEASED_CHANGES -ne 'true')
+                {
+                  throw "❌ $($unreleased.Count) commit(s) since $promotedTag haven't been in a prerelease, so Promote to Stable would release them untested. Run Next Prerelease to test them first, or tick allow_unreleased_changes to promote anyway:`n$($unreleased -join "`n")"
+                }
+              }
             }
-            if($releaseType -eq 'prerelease'){
-              write-verbose 'Adding PreRelease Tag'
-              $nextVerSplat.prerelease = $true
-            }else{
-              write-verbose 'Stable Release'
-              $nextVerSplat.stablerelease = $true
-            }
-            $nextVersion = get-mfNextSemver @nextVerSplat
           }
           Write-Verbose "NEXT VERSION SHOULD BE: $nextVersion"
           #Say what this run will do before building, at the top of the run's summary page
@@ -206,8 +217,46 @@ jobs:
             "|$(if($latest){"v$latest"}else{'none'})|$($env:RELEASE)|**v$nextVersion**|"
             ''
           ) -join "`n" >> $env:GITHUB_STEP_SUMMARY
+          #Promote to Stable builds again rather than relabelling the prerelease, as the version is in the manifest and the notes
+          if($promotedTag)
+          {
+            $builder = Get-Module ModuleForge | Select-Object -First 1
+            $builderVersion = "$($builder.Version)$(if($builder.PrivateData.PSData.Prerelease){ "-$($builder.PrivateData.PSData.Prerelease)" })"
+            $rebuild = if($unreleased.Count){
+              "**Promote to Stable builds HEAD, with $($unreleased.Count) commit(s) since $promotedTag that no prerelease has tested**, as allow_unreleased_changes is ticked. Built with ModuleForge $builderVersion."
+            }else{
+              "Promote to Stable **rebuilds the commit $promotedTag was built from**, $(git rev-parse --short HEAD), as v$nextVersion, with ModuleForge $builderVersion. The source is the same as the prerelease's."
+            }
+            "$rebuild`n" >> $env:GITHUB_STEP_SUMMARY
+          }
           write-verbose 'Compiling Changelog'
-          $changeLog = get-mfGitChangeLog -fromLastTag
+          #A stable release describes its whole prerelease series, and a prerelease what is new since the last release.
+          #ModuleForge before 1.5.0 has no -FromLastStable, so with it, stable release notes only cover the last prerelease
+          $isStableRelease = !([semver]"$nextVersion").PreReleaseLabel
+          $wholeSeries = $isStableRelease -and (Get-Command Get-MFGitChangeLog).Parameters.ContainsKey('FromLastStable')
+          if($wholeSeries)
+          {
+            $changeLog = get-mfGitChangeLog -FromLastStable
+          }else{
+            if($isStableRelease){ write-warning 'This ModuleForge has no Get-MFGitChangeLog -FromLastStable, so these release notes only cover changes since the last prerelease. Update the ModuleForge pin in BuildDependencies.psd1' }
+            $changeLog = get-mfGitChangeLog -fromLastTag
+          }
+          #Title the notes and say where they start, so a prerelease's notes can't be mistaken for a stable release's whole series.
+          #Get-MFGitChangeLog starts with a plain '# Change Log' heading, which this replaces
+          $earlierTags = @(git tag --list | Where-Object { $_ -cmatch $semverTag } | ForEach-Object { $tagVersion = $null; if([semver]::TryParse(($_ -replace '^v', ''), [ref]$tagVersion) -and $tagVersion -lt [semver]"$nextVersion"){ [PSCustomObject]@{ Tag = $_; Version = $tagVersion } } } | Sort-Object -Property Version -Descending)
+          if($wholeSeries)
+          {
+            $since = $earlierTags | Where-Object { !$_.Version.PreReleaseLabel } | Select-Object -First 1
+            $prereleaseCount = @($earlierTags | Where-Object { $_.Version.PreReleaseLabel -and (!$since -or $_.Version -gt $since.Version) }).Count
+            $across = if($prereleaseCount){ ", across $prereleaseCount prerelease$(if($prereleaseCount -ne 1){ 's' })" }
+            $title = '# Complete Series Change Log'
+            $range = if($since){ "_Everything since $($since.Tag), the last stable release$across._" }else{ "_Everything so far, as this is the first stable release$across._" }
+          }else{
+            $since = $earlierTags | Select-Object -First 1
+            $title = if($isStableRelease){ '# Change Log' }else{ '# Prerelease Change Log' }
+            $range = if(!$since){ '_Everything so far, as this is the first release._' }elseif($isStableRelease){ "_Changes since $($since.Tag) only._" }else{ "_Changes since $($since.Tag). The stable release will list the whole series._" }
+          }
+          $changeLog = "$title`n$range`n`n" + (($changeLog -join "`n") -replace '^# Change Log\s*', '' -replace '^# No relevant commit messages to convert to changelog', '_No conventional commits in this range._')
           Build-mfProject -version $nextVersion -InformationAction Continue -releaseNotes $changeLog
           write-verbose "Push $nextVersion to workflow as EnvVar"
           write-output "next_version=$nextVersion" >> $env:GITHUB_OUTPUT
@@ -328,11 +377,11 @@ jobs:
             write-warning "Release $ver already exists, so it is left as it is"
             exit 0
           }
-          $releaseName = "Release $($ver)"
+          $releaseName = if($ver -like '*-*'){ "Prerelease $ver" }else{ "Release $ver" }
           #Reuse changelog from buildAndRelease step
           $markdownText = $($env:CHANGE_LOG)
           if(!$markdownText){
-            $markdownText = "#Release Version: $ver`n_no changelog provided_`n"
+            $markdownText = "# Release $ver`n_no changelog provided_`n"
           }
           #Get the NuPkg file to send with the release
           $currentPath = get-location

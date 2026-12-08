@@ -6,7 +6,7 @@ function Measure-MFHelpExample
 
         .DESCRIPTION
             The docs site is generated from comment-based help, and an example is the first thing most
-            people look for. Only functions in source/functions are checked, as those are the ones exported.
+            people look for. Only functions in source/functions or source/public are checked, as those are the ones exported.
     #>
     [CmdletBinding()]
     [OutputType([Microsoft.Windows.PowerShell.ScriptAnalyzer.Generic.DiagnosticRecord[]])]
@@ -18,7 +18,8 @@ function Measure-MFHelpExample
     process{
         #Called for every script block in a file. Only the file's top level is checked, so nothing is reported twice
         if($null -ne $ScriptBlockAst.Parent){ return }
-        if($ScriptBlockAst.Extent.File -notmatch '[\\/]functions[\\/]'){ return }
+        #The exported functions, in source/functions or source/public. Matched from source, so a project stored under a folder named functions isn't read as all public
+        if($ScriptBlockAst.Extent.File -notmatch '[\\/]source[\\/](functions|public)[\\/]'){ return }
 
         $functions = $ScriptBlockAst.FindAll({ $args[0] -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $false)
         foreach($function in $functions)

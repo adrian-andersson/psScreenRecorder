@@ -1,5 +1,5 @@
 # =============================================================================
-# OPTIONAL WORKFLOW — rename to enable
+# OPTIONAL WORKFLOW — turn on with Add-MFProjectRules
 # =============================================================================
 #
 # The default PSScriptAnalyzer workflow checks your code follows expected
@@ -8,7 +8,8 @@
 # advisory, so they never block a pull request.
 #
 # TO ENABLE:
-#   1. Rename this file to projectRules.yml (remove the .example extension)
+#   1. Run Add-MFProjectRules, which adds this file as projectRules.yml with
+#      ModuleForge's rule sets, or Add-MFProjectWorkflow -Name ProjectRules for the file alone
 #   2. Add rules to a PSScriptAnalyzer folder in the root of your repository.
 #      The files in that folder decide what runs. With no files, this workflow
 #      exits early and posts no comment.

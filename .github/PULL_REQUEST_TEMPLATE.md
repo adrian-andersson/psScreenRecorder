@@ -25,6 +25,6 @@
 - [ ] **New Prerelease Series: minor**: the first feature since the last stable release
 - [ ] **New Prerelease Series: major**: the first breaking change since the last stable release
 - [ ] **No build yet**: more pull requests to come first
-- [ ] **Promote to Stable**: the last pull request in the series, once its prerelease is tested
+- [ ] **Promote to Stable**: this finishes the series. Build a Next Prerelease with it, test that, then promote
 
 <!-- ModuleForge's pull request template. Adapt it to your project, or replace it -->

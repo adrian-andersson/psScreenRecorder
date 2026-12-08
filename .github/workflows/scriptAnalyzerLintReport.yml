@@ -41,10 +41,8 @@ jobs:
             Import-Module PSScriptAnalyzer -RequiredVersion $env:MF_PSSA_VERSION -ErrorAction Stop
             write-verbose 'Declaring PSScriptAnalyzer Params'
             $severity = @('Error','Warning','Information')
-            $sourcePath = @(
-                $(join-path $(join-path '.' -childPath 'source') -childPath functions)
-                $(join-path $(join-path '.' -childPath 'source') -childPath private)
-            )
+            #Exported functions can be in source/functions, source/public or both. Only folders that exist, as a missing one would fail the step
+            $sourcePath = @('functions','public','private' | ForEach-Object { join-path $(join-path '.' -childPath 'source') -childPath $_ } | Where-Object { test-path $_ })
             $weights = @{
                 Error = 50
                 Warning = 15
@@ -61,7 +59,7 @@ jobs:
                 }
             }
             write-verbose 'Getting source function and private files'
-            $sourceFiles = Get-ChildItem -Recurse -Include '*.ps1' -Exclude '*.Tests.ps1' -Path $sourcePath
+            $sourceFiles = if($sourcePath){ Get-ChildItem -Recurse -Include '*.ps1' -Exclude '*.Tests.ps1' -Path $sourcePath }
             $capture = [System.Collections.Generic.List[object]]::new()
             #Do it this way so we can filter out pester files.
             #Temp suspend verbosity, its really noisy here
@@ -79,7 +77,7 @@ jobs:
             $scanStatus = if($canaryHits -lt 1){
                 '❌ **PSScriptAnalyzer did not run correctly.** It missed a known problem, so these results can not be trusted. Check the output for errors'
             }elseif(@($sourceFiles).Count -lt 1){
-                '⚠️ **No source files found** in source/functions or source/private, so nothing was checked'
+                '⚠️ **No source files found** in source/functions, source/public or source/private, so nothing was checked'
             }
             write-verbose "Canary findings: $canaryHits. $scanSummary"
             $psScriptAnalyzerVer = (get-module PSScriptAnalyzer|Select-object @{name='version';expression={if($_.PrivateData.PSData.Prerelease){"$($_.Version)-$($_.PrivateData.PSData.Prerelease)"}else{"$($_.Version)"}}}).version
