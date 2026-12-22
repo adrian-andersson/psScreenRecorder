@@ -1,20 +1,28 @@
 # =============================================================================
-# OPTIONAL WORKFLOW — rename to enable
+# OPTIONAL WORKFLOW — turn on with Add-MFProjectRules
 # =============================================================================
 #
 # The default PSScriptAnalyzer workflow checks your code follows expected
 # PowerShell idioms. This one checks it follows your own, and posts its own
-# pull request comment. It never repeats the default rules, and findings are
-# advisory, so they never block a pull request.
+# pull request comment. It never repeats the default rules. Findings are
+# advisory, unless the projectRulesMustPass setting names their rule set:
+#   Update-MFProject -ProjectRulesMustPass SecretsScan
+# Then the projectRulesCheck job fails for them.
+#
+# The comment starts with the exceptions the pull request makes to the checks,
+# such as a new suppression, a skipped test or a coverage target lowered, as
+# decisions for a reviewer to check. scripts/Get-MFRuleException.ps1 lists them.
 #
 # TO ENABLE:
-#   1. Rename this file to projectRules.yml (remove the .example extension)
+#   1. Run Add-MFProjectRules, which adds this file as projectRules.yml with
+#      ModuleForge's rule sets, or Add-MFProjectWorkflow -Name ProjectRules for the file alone
 #   2. Add rules to a PSScriptAnalyzer folder in the root of your repository.
 #      The files in that folder decide what runs. With no files, this workflow
 #      exits early and posts no comment.
 #
 #      PSScriptAnalyzer/*.psd1          Settings files naming the rules to run
 #      PSScriptAnalyzer/rules/<Name>/   Custom rule modules
+#      PSScriptAnalyzer/testRules/      The same, run on *.Tests.ps1 files
 #
 # EXAMPLE - check for Constrained Language Mode compatibility:
 #   Save this as PSScriptAnalyzer/clm.psd1. It needs PSScriptAnalyzer 1.25.0+
@@ -49,30 +57,87 @@ on:
 
 
 jobs:
-  projectRules:
+  #Reads which rule sets' findings fail the check from moduleForgeConfig.xml, as Update-MFProject sets it. For a pull
+  #request, from the branch it merges into, so it can't loosen its own checks
+  settings:
     runs-on: ubuntu-latest
-    continue-on-error: true
+    permissions:
+      contents: read
+    outputs:
+      projectRulesMustPass: ${{ steps.settings.outputs.projectRulesMustPass }}
+    steps:
+      - name: Checkout the settings
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ github.event.pull_request.base.sha || github.sha }}
+          sparse-checkout: moduleForgeConfig.xml
+          sparse-checkout-cone-mode: false
+
+      - name: Read which findings fail the check
+        id: settings
+        shell: pwsh
+        run: |
+          #BEGIN project rules setting
+          $config = Import-Clixml -LiteralPath ./moduleForgeConfig.xml -ErrorAction Stop
+          #A config saved from a hashtable reads back as one, whose names are its keys
+          $names = if($config -is [Collections.IDictionary]){ @($config.Keys) }else{ @($config.PSObject.Properties.Name) }
+          #Rule set names, as a list a step can split. A name that couldn't be a rule set's is left out
+          $mustPass = @($(if($names -contains 'projectRulesMustPass'){ $config.projectRulesMustPass }) | Where-Object { "$_" -match '^[A-Za-z0-9_.-]+$' } | ForEach-Object { "$_" }) -join ','
+          #END project rules setting
+          "projectRulesMustPass=$mustPass" >> $env:GITHUB_OUTPUT
+
+  projectRules:
+    needs: settings
+    runs-on: ubuntu-latest
+    continue-on-error: true #A rule set that can't run is reported, not failed. projectRulesCheck fails for the sets that must pass
     permissions:
       contents: read #Custom rules run in this job, so it gets nothing else
     outputs:
       report: ${{ steps.project_rules.outputs.report }}
+      ran: ${{ steps.project_rules.outputs.ran }}
+      notClean: ${{ steps.project_rules.outputs.notClean }}
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 2 #A pull request is a merge commit, and its first parent is what the exceptions are compared with
 
       - name: Run project rules
         shell: pwsh
         id: project_rules
+        env:
+          MUST_PASS: ${{ needs.settings.outputs.projectRulesMustPass }}
+          BASE_REF: ${{ github.base_ref }}
         run: |
-          $result = & ./scripts/Invoke-MFProjectRules.ps1 -InstallPSScriptAnalyzer
-          if($result.HasRuleSets)
+          $rules = @{ InstallPSScriptAnalyzer = $true }
+          #A copy of the script from before projectRulesMustPass hasn't got -MustPass, which only words the report
+          if((Get-Command ./scripts/Invoke-MFProjectRules.ps1).Parameters.ContainsKey('MustPass')){ $rules.MustPass = @("$env:MUST_PASS" -split ',' | Where-Object { $_ }) }
+          $result = & ./scripts/Invoke-MFProjectRules.ps1 @rules
+          #BEGIN rule exceptions
+          #On a pull request, the exceptions it makes to the checks come first, as decisions for a reviewer to check. Its
+          #merge commit's first parent is the branch it merges into, so that's what it's compared with
+          $exceptions = $null
+          if((Test-Path -LiteralPath ./scripts/Get-MFRuleException.ps1) -and @("$(git rev-list --parents -n 1 HEAD 2>$null)".Trim() -split ' ').Count -eq 3)
           {
-            #Base64 so nothing in a rule message can break out of the job output
-            "report=$([Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($result.Report)))" >> $env:GITHUB_OUTPUT
+            try{
+              $exceptions = (& ./scripts/Get-MFRuleException.ps1 -Base 'HEAD^1' -BaseName "$env:BASE_REF").Report
+            }catch{
+              Write-Warning "Couldn't list the exceptions to the checks: $($_.Exception.Message)"
+            }
           }
+          #END rule exceptions
+          if($result.HasRuleSets -or $exceptions)
+          {
+            $report = @($exceptions; if($result.HasRuleSets){ $result.Report }) -ne $null -join "`n"
+            #Base64 so nothing in a rule message can break out of the job output
+            "report=$([Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($report)))" >> $env:GITHUB_OUTPUT
+          }
+          #The sets that ran, and those with findings or that couldn't run, for projectRulesCheck
+          "ran=$(@($result.RuleSets | ForEach-Object Name) -join ',')" >> $env:GITHUB_OUTPUT
+          "notClean=$(@($result.RuleSets | Where-Object Status -ne 'Clean' | ForEach-Object Name) -join ',')" >> $env:GITHUB_OUTPUT
 
   projectRulesComment:
     needs: projectRules
@@ -101,3 +166,34 @@ jobs:
         with:
           path: projectRules.md
           header: projectRules
+
+  #Fails for the rule sets projectRulesMustPass names that have findings, or couldn't run. The rest stay advisory.
+  #Skipped when it names none. Whether a failure blocks the merge is up to branch protection
+  projectRulesCheck:
+    needs: [settings, projectRules]
+    if: always() && needs.settings.outputs.projectRulesMustPass != ''
+    runs-on: ubuntu-latest
+    permissions: {} #Only compares names, so it needs no token access
+    steps:
+      - name: Check the rule sets that must pass
+        shell: pwsh
+        env:
+          RAN: ${{ needs.projectRules.outputs.ran }} #PR code writes these values, so keep them out of the script text
+          NOT_CLEAN: ${{ needs.projectRules.outputs.notClean }}
+          MUST_PASS: ${{ needs.settings.outputs.projectRulesMustPass }}
+        run: |
+          #BEGIN project rules check
+          $mustPass = @("$env:MUST_PASS" -split ',' | Where-Object { $_ })
+          $ran = @("$env:RAN" -split ',' | Where-Object { $_ -match '^[A-Za-z0-9_.-]+$' })
+          $notClean = @("$env:NOT_CLEAN" -split ',' | Where-Object { $_ -match '^[A-Za-z0-9_.-]+$' })
+          #Matched without regard to case. A set that must pass and didn't run, such as a misspelled name, fails too
+          $blocking = @($notClean | Where-Object { $_ -in $mustPass })
+          $missing = @($mustPass | Where-Object { $_ -notin $ran })
+          $message = @(
+            if($blocking){ "$($blocking -join ', ') didn't come back clean" }
+            if($missing){ "$($missing -join ', ') didn't run" }
+          ) -join '. '
+          if($message){ $message = "$message. projectRulesMustPass names them, so they fail the check" }
+          #END project rules check
+          if($message){ "::error title=Project Rules::$message"; exit 1 }
+          "Clean: $($mustPass -join ', ')"

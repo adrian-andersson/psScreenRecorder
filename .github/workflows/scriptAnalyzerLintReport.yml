@@ -8,12 +8,43 @@ on:
 
 
 jobs:
+  #Reads whether lint findings fail the check from moduleForgeConfig.xml, as Update-MFProject -LintMustPass sets it. For a
+  #pull request, from the branch it merges into, so it can't loosen its own checks
+  settings:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      lintMustPass: ${{ steps.settings.outputs.lintMustPass }}
+    steps:
+      - name: Checkout the settings
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ github.event.pull_request.base.sha || github.sha }}
+          sparse-checkout: moduleForgeConfig.xml
+          sparse-checkout-cone-mode: false
+
+      - name: Read whether findings fail the check
+        id: settings
+        shell: pwsh
+        run: |
+          #BEGIN lint setting
+          $config = Import-Clixml -LiteralPath ./moduleForgeConfig.xml -ErrorAction Stop
+          #A config saved from a hashtable reads back as one, whose names are its keys
+          $names = if($config -is [Collections.IDictionary]){ @($config.Keys) }else{ @($config.PSObject.Properties.Name) }
+          $lintMustPass = if($names -contains 'lintMustPass' -and [bool]$config.lintMustPass){ 'true' }else{ 'false' }
+          #END lint setting
+          "lintMustPass=$lintMustPass" >> $env:GITHUB_OUTPUT
+
   psScriptAnalyzerReview:
+    needs: settings
     runs-on: ubuntu-latest
     permissions:
       contents: read #This job runs repository code, so it gets nothing else. The lintComment job posts the PR comment
     outputs:
       report: ${{ steps.lint_report.outputs.report }}
+      findings: ${{ steps.psscriptanalyzer_tests.outputs.findings }}
 
     steps:
       - name: Checkout repository
@@ -34,6 +65,8 @@ jobs:
       - name: Run PSScriptAnalyzer tests
         shell: pwsh
         id: psscriptanalyzer_tests
+        env:
+          LINT_MUST_PASS: ${{ needs.settings.outputs.lintMustPass }}
         run: |
             $verbosePreference = 'continue'
             #Exactly the version the install step resolved, so a newer copy elsewhere on the runner can't take its place
@@ -41,10 +74,8 @@ jobs:
             Import-Module PSScriptAnalyzer -RequiredVersion $env:MF_PSSA_VERSION -ErrorAction Stop
             write-verbose 'Declaring PSScriptAnalyzer Params'
             $severity = @('Error','Warning','Information')
-            $sourcePath = @(
-                $(join-path $(join-path '.' -childPath 'source') -childPath functions)
-                $(join-path $(join-path '.' -childPath 'source') -childPath private)
-            )
+            #Exported functions can be in source/functions, source/public or both. Only folders that exist, as a missing one would fail the step
+            $sourcePath = @('functions','public','private' | ForEach-Object { join-path $(join-path '.' -childPath 'source') -childPath $_ } | Where-Object { test-path $_ })
             $weights = @{
                 Error = 50
                 Warning = 15
@@ -61,7 +92,7 @@ jobs:
                 }
             }
             write-verbose 'Getting source function and private files'
-            $sourceFiles = Get-ChildItem -Recurse -Include '*.ps1' -Exclude '*.Tests.ps1' -Path $sourcePath
+            $sourceFiles = if($sourcePath){ Get-ChildItem -Recurse -Include '*.ps1' -Exclude '*.Tests.ps1' -Path $sourcePath }
             $capture = [System.Collections.Generic.List[object]]::new()
             #Do it this way so we can filter out pester files.
             #Temp suspend verbosity, its really noisy here
@@ -79,9 +110,11 @@ jobs:
             $scanStatus = if($canaryHits -lt 1){
                 '❌ **PSScriptAnalyzer did not run correctly.** It missed a known problem, so these results can not be trusted. Check the output for errors'
             }elseif(@($sourceFiles).Count -lt 1){
-                '⚠️ **No source files found** in source/functions or source/private, so nothing was checked'
+                '⚠️ **No source files found** in source/functions, source/public or source/private, so nothing was checked'
             }
             write-verbose "Canary findings: $canaryHits. $scanSummary"
+            #For lintCheck, which fails for them when lintMustPass is on
+            "findings=$($capture.Count)" >> $env:GITHUB_OUTPUT
             $psScriptAnalyzerVer = (get-module PSScriptAnalyzer|Select-object @{name='version';expression={if($_.PrivateData.PSData.Prerelease){"$($_.Version)-$($_.PrivateData.PSData.Prerelease)"}else{"$($_.Version)"}}}).version
             if($capture)
             {
@@ -160,7 +193,7 @@ jobs:
                 $lintResultMarkdown = @(
                     "### 🕵️ PSScriptAnalyzer Linting Results 🕵️‍♀️"
                     ''
-                    '_Code Quality Advisory Only_'
+                    $(if($env:LINT_MUST_PASS -eq 'true'){'_Findings fail the check, as lintMustPass is on_'}else{'_Code Quality Advisory Only_'})
                     ''
                     "- **Errors:** $($capture.where{$_.severity -eq 'Error'}.count)❌"
                     "- **Warnings:** $($capture.where{$_.severity -eq 'Warning'}.count)⚠️"
@@ -180,10 +213,13 @@ jobs:
                     '- _Check the workflow output for more details_'
                     '- _See [the invoke-scriptAnalyzer documentation from microsoft](https://learn.microsoft.com/en-us/powershell/module/psscriptanalyzer/invoke-scriptanalyzer) for information on how to suppress false positives_'
                     ''
-                    "### ℹ️ Runtime Info"
+                    '<details><summary>ℹ️ Runtime info</summary>'
+                    ''
                     "**PSScriptAnalyzer:** $psScriptAnalyzerVer$(if($env:MF_PSSA_SOURCE){" · $($env:MF_PSSA_SOURCE)"})"
                     "**PSVersion:** $($psversiontable.PSVersion.ToString()) $($psversiontable.PSEdition)"
                     "**OS:** $($psversiontable.OS) $($psversiontable.Platform)"
+                    ''
+                    '</details>'
                     ''
                     '_This comment was generated automatically by the CI pipeline._'
                     ''
@@ -200,10 +236,13 @@ jobs:
                     ''
                     "$scanSummary"
                     ''
-                    "### ℹ️ Runtime Info"
+                    '<details><summary>ℹ️ Runtime info</summary>'
+                    ''
                     "**PSScriptAnalyzer:** $psScriptAnalyzerVer$(if($env:MF_PSSA_SOURCE){" · $($env:MF_PSSA_SOURCE)"})"
                     "**PSVersion:** $($psversiontable.PSVersion.ToString()) $($psversiontable.PSEdition)"
                     "**OS:** $($psversiontable.OS) $($psversiontable.Platform)"
+                    ''
+                    '</details>'
                     ''
                     '_This comment was generated automatically by the CI pipeline._'
                     ''
@@ -249,3 +288,84 @@ jobs:
         with:
           path: psInvokeResult.md
           header: psInvokeResult
+
+  #Fails for lint findings when lintMustPass is on. Skipped when it's off, as findings are advisory then. Whether a
+  #failure blocks the merge is up to branch protection
+  lintCheck:
+    needs: [settings, psScriptAnalyzerReview]
+    if: needs.settings.outputs.lintMustPass == 'true'
+    runs-on: ubuntu-latest
+    permissions: {} #Only reads a number, so it needs no token access
+    steps:
+      - name: Check lint findings
+        shell: pwsh
+        env:
+          FINDINGS: ${{ needs.psScriptAnalyzerReview.outputs.findings }} #PR code writes this value, so keep it out of the script text
+        run: |
+          #BEGIN lint check
+          $findings = 0
+          $message = $(if(![int]::TryParse("$env:FINDINGS", [ref]$findings)){ "The lint run gave no count of its findings" }elseif($findings -gt 0){ "$findings lint finding(s). lintMustPass is on, so they fail the check" })
+          #END lint check
+          if($message){ "::error title=Lint::$message"; exit 1 }
+          'No lint findings'
+
+  commitSummary:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read #This job runs repository code, so it gets nothing else. The commitSummaryComment job posts the PR comment
+    outputs:
+      report: ${{ steps.commit_summary.outputs.report }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          #The branch's own commits, not the merge GitHub makes, with the full history to find where it left the base
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+
+      - name: Summarise commits
+        shell: pwsh
+        id: commit_summary
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          #Advisory, so a summary that can't be made is a note in the comment, not a failed check
+          try{
+            $null = ./scripts/Get-MFCommitSummary.ps1 -Base "origin/$($env:BASE_REF)" -ReportPath commitSummary.md -ErrorAction Stop
+          }catch{
+            "### 📝 Commit Summary`n`n⚠️ Couldn't summarise the commits: $($_.Exception.Message -replace '[<>@]','')`n"|Out-File -FilePath commitSummary.md -Encoding UTF8
+          }
+          Get-Content -Path commitSummary.md
+          #Base64 so nothing in a commit message can break out of the job output
+          "report=$([Convert]::ToBase64String([IO.File]::ReadAllBytes((Resolve-Path commitSummary.md).Path)))" >> $env:GITHUB_OUTPUT
+
+  commitSummaryComment:
+    needs: commitSummary
+    if: always() && github.event_name == 'pull_request' && needs.commitSummary.outputs.report != ''
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    permissions:
+      pull-requests: write #Needed for adding comment. This job must never checkout or run repository code
+
+    steps:
+      - name: Decode summary
+        shell: pwsh
+        env:
+          REPORT: ${{ needs.commitSummary.outputs.report }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          [IO.File]::WriteAllBytes((Join-Path (Get-Location).Path 'commitSummary.md'), [Convert]::FromBase64String($env:REPORT))
+          #When, and from which push, as GitHub only says an edited comment changed
+          $runUrl = "$($env:GITHUB_SERVER_URL)/$($env:GITHUB_REPOSITORY)/actions/runs/$($env:GITHUB_RUN_ID)"
+          $commit = if($env:HEAD_SHA -match '^[0-9a-f]{7,40}$'){ $env:HEAD_SHA.Substring(0,7) }else{ 'unknown' }
+          $attempt = if([int]$env:GITHUB_RUN_ATTEMPT -gt 1){ ", attempt $($env:GITHUB_RUN_ATTEMPT)" }
+          "`n_Updated $((Get-Date).ToUniversalTime().ToString('yyyy-MM-dd HH:mm')) UTC for commit ``$commit`` · [run $($env:GITHUB_RUN_NUMBER)$attempt]($runUrl)_"|Add-Content -Path commitSummary.md -Encoding UTF8
+
+      - name: Add Commit Summary PR Comment
+        uses: marocchino/sticky-pull-request-comment@5770ad5eb8f42dd2c4f34da00c94c5381e49af88 # v3.0.5
+        with:
+          path: commitSummary.md
+          header: commitSummary

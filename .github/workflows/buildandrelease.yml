@@ -1,5 +1,5 @@
 name: Build and Release
-run-name: "Build and Release: ${{ inputs.release }}${{ inputs.dry_run && ' - DRY RUN' || '' }}"
+run-name: "Build and Release: ${{ inputs.release }}${{ inputs.dry_run && ' - DRY RUN' || '' }}${{ inputs.handover && format(' - for {0}', inputs.handover) || '' }}"
 
 on:
   workflow_dispatch:
@@ -15,7 +15,7 @@ on:
           - 'Next Prerelease (x.y.z-prevN -> prevN+1, or starts a patch series from stable)'
           - 'New Prerelease Series: minor (x.y.z -> x.Y.0-prev001)'
           - 'New Prerelease Series: major (x.y.z -> X.0.0-prev001)'
-          - 'Promote to Stable (x.y.z-prevN -> x.y.z)'
+          - 'Promote to Stable (rebuilds the last prerelease''s commit as x.y.z)'
           #To release a stable version without a prerelease series first, uncomment these. Needs ModuleForge 1.4.1 or newer
           #- 'Stable Release: patch (x.y.z -> x.y.Z)'
           #- 'Stable Release: minor (x.y.z -> x.Y.0)'
@@ -34,20 +34,60 @@ on:
         required: false
         default: true
         type: boolean
+      allow_unreleased_changes:
+        description: 'Advanced: let Promote to Stable release commits made since the last prerelease, which no prerelease has tested'
+        required: false
+        default: false
+        type: boolean
       dry_run:
         description: 'Advanced: dry run. Work out the version and build, but do not tag, release or publish'
         required: false
         default: false
         type: boolean
+      handover:
+        description: 'Set by the Release Handover: the pull request and who asked for this release, for the run name. Leave empty when running by hand'
+        required: false
+        default: ''
+        type: string
 
+#One release at a time, so two runs can't work out the same version. A run started while one is going waits for it
+concurrency:
+  group: build-and-release
+  cancel-in-progress: false
+
+# Three jobs, so the token that can tag, release and publish never shares a machine with the module's code, and the
+# package is tested on a machine that didn't build it.
+#   build    works out the version, installs the build tools, saves what the module depends on, builds and packages.
+#            It writes what it was built with into the package's manifest, and checks the package holds what was
+#            built. It can only read. It hands the package over as an artifact of this run, kept for a day, with
+#            its SHA-256 as a job output.
+#   test     on a fresh machine, and it can only read too. It checks the package against that hash, saves the
+#            dependencies again, checks they are the ones the package's manifest records, and runs buildTest/ against
+#            the package. The tests run the module and its dependencies, which are third-party code, and code that has
+#            run on a machine can change anything later steps there use. So nothing here can release.
+#   release  on a fresh machine, with write access, once test has passed. It checks the package against the same
+#            hash, then tags, releases and publishes it. It checks out nothing and installs nothing, so none of the
+#            repository's code runs there. A dry run skips it, and the artifact shows what would have been released.
 
 jobs:
-  buildAndRelease:
+  build:
+    name: Build
     runs-on: ubuntu-latest
     permissions:
-      contents: write #required for pushing tags and creating releases
-      packages: write #Needed for publishing to Github packages
-      actions: read #Grant read access to actions and logs
+      contents: read #Checkout, with the tags the version is worked out from
+      packages: read #Dependencies from GitHub Packages, if BuildDependencies.psd1 names any
+      actions: read #The Pester check reads this repository's workflow runs
+    outputs:
+      next_version: ${{ steps.generate_tag.outputs.next_version }}
+      module_name: ${{ steps.handover.outputs.module_name }}
+      commit: ${{ steps.handover.outputs.commit }}
+      package_name: ${{ steps.handover.outputs.package_name }}
+      package_sha256: ${{ steps.handover.outputs.package_sha256 }}
+      changelog_sha256: ${{ steps.handover.outputs.changelog_sha256 }}
+      psd1_sha256: ${{ steps.handover.outputs.psd1_sha256 }}
+      psm1_sha256: ${{ steps.handover.outputs.psm1_sha256 }}
+      psgallery: ${{ steps.psgallery.outputs.publish }}
+      psgallery_workflow: ${{ steps.psgallery.outputs.workflow }}
 
     steps:
 
@@ -56,6 +96,29 @@ jobs:
         with:
           fetch-depth: 0 #Ensure we are getting all the tag history
           persist-credentials: false #The build runs repository code, so keep the token off disk. Only the tag step gets it
+
+      - name: Check the branch can release #limitReleasesToBranches in moduleForgeConfig.xml, before anything installs. A dry run works from any branch
+        if: ${{ !inputs.dry_run }}
+        shell: pwsh
+        env:
+          BRANCH: ${{ github.ref_name }}
+          REF_TYPE: ${{ github.ref_type }}
+        run: |
+          #Set with Update-MFProject -LimitReleasesToBranches. It's read from the branch being released, so it stops a release
+          #from the wrong branch by mistake, not one from someone who can change that branch's files
+          $allowed = @((Import-Clixml ./moduleForgeConfig.xml).limitReleasesToBranches | Where-Object { $_ })
+          if(!$allowed)
+          {
+            write-host 'limitReleasesToBranches is not set, so any branch can release'
+            return
+          }
+          #Git branch names can't hold * or ?, so in the setting they're only ever wildcards. -clike, as branch names are case-sensitive
+          if($env:REF_TYPE -eq 'branch' -and @($allowed | Where-Object { $env:BRANCH -clike $_ }).Count)
+          {
+            write-host "✅ $($env:BRANCH) can release, as limitReleasesToBranches allows $($allowed -join ', ')"
+            return
+          }
+          throw "❌ Build and Release can't release from the $($env:REF_TYPE) $($env:BRANCH). limitReleasesToBranches in moduleForgeConfig.xml allows only $($allowed -join ', '). Run it from one of those, or tick dry_run to check this one without releasing"
 
       - name: Git Check
         shell: pwsh
@@ -69,57 +132,81 @@ jobs:
       - name: Check Pester Test Workflow status
         shell: pwsh
         env:
-          REPO_URI: ${{ github.repository }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           $VerbosePreference = 'Continue'
           $workflow = 'pesterTest.yml'
-          $Owner = "$env:GITHUB_REPOSITORY_OWNER"
-          $Repo = "$env:GITHUB_REPOSITORY"
-          write-verbose "Owner: $owner"
-          write-verbose "Repo: $repo"
-          $repositoryUri = "https://github.com/$($env:REPO_URI)"
-          $apiUri = "https://api.github.com/repos/$Repo/actions/workflows/$Workflow/runs?per_page=2&status=completed"
-          write-verbose "apiUri: $apiUri"
-          $token = $env:GITHUB_TOKEN
           $headers = @{
-            Authorization = "token $token"
+            Authorization = "token $env:GITHUB_TOKEN"
             Accept = 'application/vnd.github.v3+json'
           }
-          $WorkflowRuns = Invoke-RestMethod -Uri $apiUri -Headers $Headers -ve
-          $LatestRun = $WorkflowRuns.workflow_runs | Select-Object -First 1
-          if(!$latestRun){throw "❌ No $($workflow) workflows found"}
-          write-verbose "LatestPesterRun Status: $($LatestRun.conclusion) LatestRun SHA: $($LatestRun.head_sha)"
-          if($latestRun.conclusion -ne 'success'){
-            throw "❌ The most recent Pester Test failed. Fix the issues before proceeding."
-          }
-          $LatestTestSHA = $LatestRun.head_sha
-          $gitLog = git log --pretty=format:"%H - %s" -n 2
-          #write-verbose "Git Log:`n$($gitLog|out-string)"
-          $split = $gitLog[0].split(' - ')
-          $lastSha = $split[0]
-          $message = $split[1]
-          write-verbose "Last Commit SHA: $lastSha"
-          if($lastSha -eq $LatestTestSHA)
+          #The commit being released, and for a merge, the pull request's last commit, which is what Pester ran on.
+          #Looked up by commit, so a Pester run on another branch or pull request doesn't count, for or against
+          $head = git rev-parse HEAD
+          $parents = @((git rev-list --parents -n 1 HEAD) -split ' ' | Select-Object -Skip 1)
+          $candidates = @($head) + @(if($parents.Count -gt 1){ $parents[1] })
+          #Finished runs are picked out here, not with the API's status filter, so there's one filter fewer to go wrong.
+          #GitHub can take a moment to list a run just after a merge, so look again, twice, before giving up
+          $attempts = 3
+          for($attempt = 1; $attempt -le $attempts; $attempt++)
           {
-            write-host '✅ Pester Test validation passed! Matched last commit'
-          }elseIf($message -like 'Merge pull request*'){
-            write-verbose 'Last commit was a merge. Checking previous commit'
-            $split2 = $gitLog[1].split(' - ')
-            $prSha = $split2[0]
-            $prMessage = $split2[1]
-            write-verbose "Last PR SHA: $prSha"
-            if($prSha -eq $LatestTestSHA)
+            foreach($sha in $candidates)
             {
-              write-host '✅ Pester Test validation passed! Matched PR Test Commit'
-            }else{
-              throw "❌ The most recent Pester Test failed. Fix the issues before proceeding."
+              $apiUri = "https://api.github.com/repos/$env:GITHUB_REPOSITORY/actions/workflows/$workflow/runs?head_sha=$sha&per_page=50"
+              write-verbose "apiUri: $apiUri"
+              $runs = @((Invoke-RestMethod -Uri $apiUri -Headers $headers).workflow_runs | Where-Object { $_ })
+              write-host "Pester runs on $sha`: $(if($runs){ ($runs | Group-Object -Property status | ForEach-Object { "$($_.Count) $($_.Name)" }) -join ', ' }else{ 'none' })"
+              $run = $runs | Where-Object { $_.status -eq 'completed' } | Sort-Object -Property created_at -Descending | Select-Object -First 1
+              if(!$run){ continue }
+              write-verbose "Latest finished Pester run on $sha`: $($run.conclusion), $($run.html_url)"
+              if($run.conclusion -ne 'success')
+              {
+                throw "❌ The latest Pester run on $sha didn't pass: $($run.html_url). Fix the issues before releasing"
+              }
+              write-host "✅ Pester passed on $sha$(if($sha -ne $head){ ', the last commit of the pull request merged' }): $($run.html_url)"
+              return
             }
-          }else{
-            throw "❌ No match on PR or primary commit with last Pester Test. Please check pester and try again!"
+            if($attempt -lt $attempts)
+            {
+              write-host "No finished Pester run found yet. Looking again in 10 seconds ($attempt of $attempts)"
+              Start-Sleep -Seconds 10
+            }
           }
+          throw "❌ No finished Pester run for $head$(if($candidates.Count -gt 1){ ", or $($candidates[1]), the last commit of the pull request merged" }). Run Pester on it, from a pull request or by hand, before releasing. If the pull request shows Pester passed, GitHub may not have listed the run yet: re-run this job"
 
-      - name: Install dependencies #Install the modules we need for the build, from BuildDependencies.psd1 unless asked otherwise
+      - name: Check Promote to Stable #Before installing anything, so a promotion that cannot go ahead stops straight away
+        if: startsWith(inputs.release, 'Promote to Stable')
+        shell: pwsh
+        env:
+          ALLOW_UNRELEASED_CHANGES: ${{ inputs.allow_unreleased_changes }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+        run: |
+          $VerbosePreference = 'Continue'
+          #The same checks the build step makes, with git alone, so a promotion that can't go ahead stops before anything installs.
+          #The build step checks again, as it works out the version
+          $semverTag = '^v?(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(-(0|[1-9]\d*|\d*[a-zA-Z-][0-9a-zA-Z-]*)(\.(0|[1-9]\d*|\d*[a-zA-Z-][0-9a-zA-Z-]*))*)?(\+[0-9a-zA-Z-]+(\.[0-9a-zA-Z-]+)*)?\z'
+          #A rerun of a run that already tagged this commit finishes that version, which the build step does
+          if([int]$env:RUN_ATTEMPT -gt 1 -and @(git tag --points-at HEAD | Where-Object { $_ -cmatch $semverTag }).Count)
+          {
+            write-host 'Rerun of a run that tagged this commit. The build step finishes that version'
+            return
+          }
+          #Newest first, by semantic version, as ModuleForge sorts them
+          $tags = @(git tag --list | Where-Object { $_ -cmatch $semverTag } | Sort-Object -Property { [semver]($_ -replace '^v','') } -Descending)
+          if(!$tags){ throw "❌ There's no release yet, so there's no prerelease to promote. Run Next Prerelease or New Prerelease Series first" }
+          $promotedTag = $tags[0]
+          if(!([semver]($promotedTag -replace '^v','')).PreReleaseLabel)
+          {
+            throw "❌ $promotedTag is already stable, so there is no prerelease to promote. Run Next Prerelease or start a New Prerelease Series first"
+          }
+          $unreleased = @(git log --format='%h %s' "$promotedTag..HEAD")
+          if($unreleased.Count -and $env:ALLOW_UNRELEASED_CHANGES -ne 'true')
+          {
+            throw "❌ $($unreleased.Count) commit(s) since $promotedTag haven't been in a prerelease, so Promote to Stable would release them untested. Run Next Prerelease to test them first, or tick allow_unreleased_changes to promote anyway:`n$($unreleased -join "`n")"
+          }
+          write-host "✅ Promoting $promotedTag$(if($unreleased.Count){ ", with $($unreleased.Count) commit(s) since, as allow_unreleased_changes is ticked" })"
+
+      - name: Install the build tools #The bootstrap: ModuleForge, Pester and the other build tools, from BuildDependencies.psd1 unless asked otherwise. Then the repository policy in BuildRepositories.psd1 applies
         shell: pwsh
         env:
           DEPENDENCY_SOURCE: ${{ github.event.inputs.dependency_source }}
@@ -131,7 +218,13 @@ jobs:
             'psgallery-prerelease' { write-verbose '********WARNING: Will use the latest ModuleForge, even if it is a prerelease ********'; 'PSGalleryPrerelease' }
             default { 'RequiredResourceFile' }
           }
-          $installed = ./scripts/Install-MFBuildDependencies.ps1 -Source $source -Name ModuleForge
+          #dependency_source chooses ModuleForge only. When it isn't the file, that install goes first, as the bootstrap
+          #unregisters PSGallery where the repository policy says nothing else in the job may come from it
+          $fromGallery = if($source -ne 'RequiredResourceFile'){ ./scripts/Install-MFBuildDependencies.ps1 -Source $source -Name ModuleForge }
+          #The build tools BuildDependencies.psd1 lists, at their pins. Installing runs none of their code
+          $tools = ./scripts/Install-MFBuildDependencies.ps1 -Bootstrap
+          $tools|Format-Table
+          $installed = if($fromGallery){ $fromGallery }else{ $tools | Where-Object Name -eq 'ModuleForge' }
           $installed|Format-Table
           #Each step is a new session, so later steps import this exact version, in case a persistent runner has others
           $moduleForgeVersion = $installed.Version -replace '-.*$',''
@@ -141,6 +234,18 @@ jobs:
           $moduleList = @('Microsoft.PowerShell.PSResourceGet','ModuleForge')
           get-module $moduleList|Select-object Name,@{name='version';expression={if($_.PrivateData.PSData.Prerelease){"$($_.Version)-$($_.PrivateData.PSData.Prerelease)"}else{"$($_.Version)"}}}|Format-Table
 
+      - name: Save dependencies #What the module depends on, from BuildDependencies.psd1, into this run's own folder, so nothing the runner already has stands in
+        shell: pwsh
+        run: |
+          $VerbosePreference = 'Continue'
+          #Each module at the version the file pins, from the repository it names. The step stops if one came from
+          #anywhere else. It also writes mfBuildSetup.json there: what was saved, with hashes, for the manifest's record
+          $savePath = Join-Path -Path $env:RUNNER_TEMP -ChildPath 'mfModules'
+          $saved = ./scripts/Install-MFBuildDependencies.ps1 -SavePath $savePath
+          $saved|Format-Table
+          #Later steps put this folder first on PSModulePath, so they import what was saved here
+          "MF_DEPENDENCY_PATH=$savePath" >> $env:GITHUB_ENV
+
       - name: Get next version and build #Execute the moduleForge command to create new module files
         shell: pwsh
         id: generate_tag
@@ -148,13 +253,19 @@ jobs:
         env:
           RELEASE: ${{ inputs.release }}
           DRY_RUN: ${{ inputs.dry_run }}
+          ALLOW_UNRELEASED_CHANGES: ${{ inputs.allow_unreleased_changes }}
           RUN_ATTEMPT: ${{ github.run_attempt }}
         run: |
           $VerbosePreference = 'Continue'
+          #What the module depends on, as saved for this run, ahead of anything else on the runner
+          $env:PSModulePath = "$($env:MF_DEPENDENCY_PATH)$([IO.Path]::PathSeparator)$($env:PSModulePath)"
           import-module ModuleForge -RequiredVersion $env:MODULEFORGE_VERSION
           #A rerun of a run that already tagged this commit should finish that version, not make another.
           #Drop the local tag so the version and changelog are worked out as they were. The tag step puts it back
-          $existingTag = if([int]$env:RUN_ATTEMPT -gt 1){ git tag --points-at HEAD | Where-Object { $_ -match '^v\d+\.\d+\.\d+' } | Select-Object -First 1 }
+          #Only tags that are semantic versions exactly count, from semver.org with an optional leading v, as ModuleForge reads them.
+          #Others, such as v1.5, 01.2.3 or a .NET four-part v1.2.3.4, are left out
+          $semverTag = '^v?(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(-(0|[1-9]\d*|\d*[a-zA-Z-][0-9a-zA-Z-]*)(\.(0|[1-9]\d*|\d*[a-zA-Z-][0-9a-zA-Z-]*))*)?(\+[0-9a-zA-Z-]+(\.[0-9a-zA-Z-]+)*)?\z'
+          $existingTag = if([int]$env:RUN_ATTEMPT -gt 1){ git tag --points-at HEAD | Where-Object { $_ -cmatch $semverTag } | Select-Object -First 1 }
           if($existingTag)
           {
             write-verbose "Rerun of a run that tagged this commit as $existingTag. Finishing that version"
@@ -173,27 +284,52 @@ jobs:
             write-verbose "Version Release Type: $releaseType"
             $versionType = if($choice -match '\b(major|minor|patch)\b'){ $Matches[1].ToLower() }else{ 'none' }
             write-verbose "Version Increment Type: $versionType"
-            if($releaseType -eq 'stable' -and $versionType -eq 'none' -and !([semver]$latest).PreReleaseLabel)
+            #A project's first release starts at the startVersion in moduleForgeConfig.xml, or 1 for a config without one:
+            #such as 1.0.0-prev001, or 1.0.0 for a Stable Release, whatever the increment
+            $firstRelease = !@(git tag --list | Where-Object { $_ -cmatch $semverTag }).Count
+            if($firstRelease)
             {
-              throw "❌ v$latest is already stable, so there is no prerelease to promote. Run Next Prerelease or start a New Prerelease Series first. To release a stable version without a prerelease series, uncomment the Stable Release options in .github/workflows/buildandrelease.yml"
-            }
-            $nextVerSplat = @{
-              version = $latest #The current version
-            }
-            if($versionType -eq 'none'){
-              write-verbose 'Bumping current version'
+              if($choice -match '^Promote to Stable'){ throw "❌ There's no release yet, so there's no prerelease to promote. Run Next Prerelease or New Prerelease Series first" }
+              $projectConfig = Import-Clixml -Path ./moduleForgeConfig.xml
+              #A major version, such as 2, or a full version, such as 2.3.0
+              $startVersion = "$($projectConfig.startVersion)"
+              $startVersion = if(!$startVersion){ '1.0.0' }elseif($startVersion -match '^[0-9]+$'){ "$startVersion.0.0" }else{ $startVersion }
+              $nextVersion = if($releaseType -eq 'prerelease'){ [semver]"$startVersion-prev001" }else{ [semver]$startVersion }
+              write-verbose "No version tag yet, so this is the first release, starting at $startVersion"
+              $latest = $null
             }else{
-              write-verbose "Changing $versionType version"
-              $nextVerSplat.increment = $versionType
+              if($releaseType -eq 'stable' -and $versionType -eq 'none' -and !([semver]$latest).PreReleaseLabel)
+              {
+                throw "❌ v$latest is already stable, so there is no prerelease to promote. Run Next Prerelease or start a New Prerelease Series first. To release a stable version without a prerelease series, uncomment the Stable Release options in .github/workflows/buildandrelease.yml"
+              }
+              $nextVerSplat = @{
+                version = $latest #The current version
+              }
+              if($versionType -eq 'none'){
+                write-verbose 'Bumping current version'
+              }else{
+                write-verbose "Changing $versionType version"
+                $nextVerSplat.increment = $versionType
+              }
+              if($releaseType -eq 'prerelease'){
+                write-verbose 'Adding PreRelease Tag'
+                $nextVerSplat.prerelease = $true
+              }else{
+                write-verbose 'Stable Release'
+                $nextVerSplat.stablerelease = $true
+              }
+              $nextVersion = get-mfNextSemver @nextVerSplat
+              #Promote to Stable rebuilds the commit of the prerelease it promotes. A commit since then no prerelease has tested
+              if($choice -match '^Promote to Stable')
+              {
+                $promotedTag = @(git tag --list | Where-Object { $_ -cmatch $semverTag -and ($_ -replace '^v', '') -eq "$latest" })[0]
+                $unreleased = @(git log --format='%h %s' "$promotedTag..HEAD")
+                if($unreleased.Count -and $env:ALLOW_UNRELEASED_CHANGES -ne 'true')
+                {
+                  throw "❌ $($unreleased.Count) commit(s) since $promotedTag haven't been in a prerelease, so Promote to Stable would release them untested. Run Next Prerelease to test them first, or tick allow_unreleased_changes to promote anyway:`n$($unreleased -join "`n")"
+                }
+              }
             }
-            if($releaseType -eq 'prerelease'){
-              write-verbose 'Adding PreRelease Tag'
-              $nextVerSplat.prerelease = $true
-            }else{
-              write-verbose 'Stable Release'
-              $nextVerSplat.stablerelease = $true
-            }
-            $nextVersion = get-mfNextSemver @nextVerSplat
           }
           Write-Verbose "NEXT VERSION SHOULD BE: $nextVersion"
           #Say what this run will do before building, at the top of the run's summary page
@@ -206,8 +342,46 @@ jobs:
             "|$(if($latest){"v$latest"}else{'none'})|$($env:RELEASE)|**v$nextVersion**|"
             ''
           ) -join "`n" >> $env:GITHUB_STEP_SUMMARY
+          #Promote to Stable builds again rather than relabelling the prerelease, as the version is in the manifest and the notes
+          if($promotedTag)
+          {
+            $builder = Get-Module ModuleForge | Select-Object -First 1
+            $builderVersion = "$($builder.Version)$(if($builder.PrivateData.PSData.Prerelease){ "-$($builder.PrivateData.PSData.Prerelease)" })"
+            $rebuild = if($unreleased.Count){
+              "**Promote to Stable builds HEAD, with $($unreleased.Count) commit(s) since $promotedTag that no prerelease has tested**, as allow_unreleased_changes is ticked. Built with ModuleForge $builderVersion."
+            }else{
+              "Promote to Stable **rebuilds the commit $promotedTag was built from**, $(git rev-parse --short HEAD), as v$nextVersion, with ModuleForge $builderVersion. The source is the same as the prerelease's."
+            }
+            "$rebuild`n" >> $env:GITHUB_STEP_SUMMARY
+          }
           write-verbose 'Compiling Changelog'
-          $changeLog = get-mfGitChangeLog -fromLastTag
+          #A stable release describes its whole prerelease series, and a prerelease what is new since the last release.
+          #ModuleForge before 1.5.0 has no -FromLastStable, so with it, stable release notes only cover the last prerelease
+          $isStableRelease = !([semver]"$nextVersion").PreReleaseLabel
+          $wholeSeries = $isStableRelease -and (Get-Command Get-MFGitChangeLog).Parameters.ContainsKey('FromLastStable')
+          if($wholeSeries)
+          {
+            $changeLog = get-mfGitChangeLog -FromLastStable
+          }else{
+            if($isStableRelease){ write-warning 'This ModuleForge has no Get-MFGitChangeLog -FromLastStable, so these release notes only cover changes since the last prerelease. Update the ModuleForge pin in BuildDependencies.psd1' }
+            $changeLog = get-mfGitChangeLog -fromLastTag
+          }
+          #Title the notes and say where they start, so a prerelease's notes can't be mistaken for a stable release's whole series.
+          #Get-MFGitChangeLog starts with a plain '# Change Log' heading, which this replaces
+          $earlierTags = @(git tag --list | Where-Object { $_ -cmatch $semverTag } | ForEach-Object { $tagVersion = $null; if([semver]::TryParse(($_ -replace '^v', ''), [ref]$tagVersion) -and $tagVersion -lt [semver]"$nextVersion"){ [PSCustomObject]@{ Tag = $_; Version = $tagVersion } } } | Sort-Object -Property Version -Descending)
+          if($wholeSeries)
+          {
+            $since = $earlierTags | Where-Object { !$_.Version.PreReleaseLabel } | Select-Object -First 1
+            $prereleaseCount = @($earlierTags | Where-Object { $_.Version.PreReleaseLabel -and (!$since -or $_.Version -gt $since.Version) }).Count
+            $across = if($prereleaseCount){ ", across $prereleaseCount prerelease$(if($prereleaseCount -ne 1){ 's' })" }
+            $title = '# Complete Series Change Log'
+            $range = if($since){ "_Everything since $($since.Tag), the last stable release$across._" }else{ "_Everything so far, as this is the first stable release$across._" }
+          }else{
+            $since = $earlierTags | Select-Object -First 1
+            $title = if($isStableRelease){ '# Change Log' }else{ '# Prerelease Change Log' }
+            $range = if(!$since){ '_Everything so far, as this is the first release._' }elseif($isStableRelease){ "_Changes since $($since.Tag) only._" }else{ "_Changes since $($since.Tag). The stable release will list the whole series._" }
+          }
+          $changeLog = "$title`n$range`n`n" + (($changeLog -join "`n") -replace '^# Change Log\s*', '' -replace '^# No relevant commit messages to convert to changelog', '_No conventional commits in this range._')
           Build-mfProject -version $nextVersion -InformationAction Continue -releaseNotes $changeLog
           write-verbose "Push $nextVersion to workflow as EnvVar"
           write-output "next_version=$nextVersion" >> $env:GITHUB_OUTPUT
@@ -226,6 +400,8 @@ jobs:
           INCLUDE_SOURCE_METADATA: ${{ github.event.inputs.include_source_metadata }}
         run: |
           $VerbosePreference = 'continue'
+          #The modules the manifest requires, as saved for this run, so publishing finds them
+          $env:PSModulePath = "$($env:MF_DEPENDENCY_PATH)$([IO.Path]::PathSeparator)$($env:PSModulePath)"
           import-module ModuleForge -RequiredVersion $env:MODULEFORGE_VERSION
           $repositoryUri = "https://github.com/$($env:REPO_URI)"
           write-verbose "Repository URI: $repositoryUri"
@@ -269,6 +445,33 @@ jobs:
           }
           add-mfRepositoryXmlData @repositoryXmlSplat
 
+      - name: Record what it was built with #Into the manifest inside the package: the dependencies saved for this run, the build tools and the environment
+        shell: pwsh
+        if: success()
+        run: |
+          $VerbosePreference = 'Continue'
+          import-module ModuleForge -RequiredVersion $env:MODULEFORGE_VERSION
+          if(!(get-command Add-MFDependencyRecord -ErrorAction SilentlyContinue))
+          {
+            write-warning 'This ModuleForge version has no Add-MFDependencyRecord, so the manifest has no record of what it was built with. Update the ModuleForge pin in BuildDependencies.psd1'
+            return
+          }
+          $moduleName = (Import-Clixml moduleForgeConfig.xml).moduleName
+          $nuRef = (get-childItem -path (join-path -path (get-location) -childPath 'LocalRepository') -recurse -filter *.nupkg).fullname
+          #It first checks the package against the build: every file that was built is in it unchanged, the root module
+          #included, and nothing else is. Then only the manifest changes, by gaining the record. A difference stops the run
+          $recordSplat = @{
+            NugetPackagePath = $nuRef
+            SetupFile = Join-Path -Path $env:MF_DEPENDENCY_PATH -ChildPath 'mfBuildSetup.json'
+            BuildPath = Join-Path -Path (get-location) -ChildPath "build/$moduleName"
+          }
+          $record = Add-MFDependencyRecord @recordSplat
+          $record|Format-List
+          if($record.Recorded)
+          {
+            "The manifest records what $moduleName was built with: $($record.Dependencies) dependenc$(if($record.Dependencies -eq 1){ 'y' }else{ 'ies' }) and $($record.BuildToolDependencies) build tool$(if($record.BuildToolDependencies -ne 1){ 's' }), each with the SHA-256 of its content. The package holds exactly what was built.`n" >> $env:GITHUB_STEP_SUMMARY
+          }
+
       - name: Build summary #Version, size and hashes on the run's summary page
         shell: pwsh
         if: success()
@@ -282,42 +485,291 @@ jobs:
             write-warning 'This ModuleForge version has no Get-MFBuildSummary, so there is no build summary'
           }
 
-      - name: Create new tag #Create version tag
+      - name: Decide on PSGallery #Whether the release job starts the PSGallery workflow: publishStableToPSGallery in moduleForgeConfig.xml
+        id: psgallery
+        if: success()
         shell: pwsh
-        if: success() && !inputs.dry_run #A dry run stops before anything is tagged, released or published
         env:
+          RELEASE: ${{ inputs.release }}
+          ALLOW_UNRELEASED_CHANGES: ${{ inputs.allow_unreleased_changes }}
+          DRY_RUN: ${{ inputs.dry_run }}
+          VISIBILITY: ${{ github.event.repository.visibility }}
           NEXT_VERSION: ${{ steps.generate_tag.outputs.next_version }}
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PSGALLERY_WORKFLOW: psgalleryRelease.yml
+        run: |
+          #Set with Update-MFProject -PublishStableToPSGallery. Only Promote to Stable publishes, as it rebuilds the commit a
+          #prerelease was built from, so what reaches PSGallery has been tested as that prerelease
+          $config = Import-Clixml ./moduleForgeConfig.xml
+          $ver = "v$($env:NEXT_VERSION)"
+          $publish = $false
+          $reason = if(!$config.publishStableToPSGallery){
+            $null
+          }elseif($env:RELEASE -notlike 'Promote to Stable*'){
+            if($env:NEXT_VERSION -notlike '*-*'){ "Only Promote to Stable publishes to PSGallery by itself, so $ver isn't published. Run $($env:PSGALLERY_WORKFLOW) with tag $ver to publish it" }
+          }elseif($env:ALLOW_UNRELEASED_CHANGES -eq 'true'){
+            "$ver isn't published to PSGallery, as allow_unreleased_changes released commits no prerelease has tested. Run $($env:PSGALLERY_WORKFLOW) with tag $ver once you're happy with it"
+          }elseif(!(Test-Path -Path (Join-Path -Path '.github/workflows' -ChildPath $env:PSGALLERY_WORKFLOW))){
+            "publishStableToPSGallery is set, but there's no .github/workflows/$($env:PSGALLERY_WORKFLOW), so $ver isn't published to PSGallery. Add it with Add-MFProjectWorkflow -Name PSGalleryRelease"
+          }elseif($env:VISIBILITY -ne 'public' -and !$config.allowPSGalleryPublishForPrivateRepo){
+            "$ver isn't published to PSGallery, as this repository is $(if($env:VISIBILITY){ $env:VISIBILITY }else{ 'not public' }). PSGallery is public, so to publish from it set allowPSGalleryPublishForPrivateRepo with Update-MFProject -AllowPSGalleryPublishForPrivateRepo `$true"
+          }elseif($env:DRY_RUN -eq 'true'){
+            "This is a dry run, so $ver isn't published to PSGallery. A real run would start $($env:PSGALLERY_WORKFLOW) once it's released"
+          }else{
+            $publish = $true
+            "The release job starts $($env:PSGALLERY_WORKFLOW) to publish $ver to PSGallery, once it's released"
+          }
+          if(!$config.publishStableToPSGallery){ write-host 'publishStableToPSGallery is not set, so the release is not published to PSGallery' }
+          elseif($reason){ write-host $reason; "$reason`n" >> $env:GITHUB_STEP_SUMMARY }
+          else{ write-host "$ver is a prerelease, so it isn't published to PSGallery" }
+          "publish=$($publish.ToString().ToLower())" >> $env:GITHUB_OUTPUT
+          "workflow=$($env:PSGALLERY_WORKFLOW)" >> $env:GITHUB_OUTPUT
+
+      - name: Hand over the package #The package and change log, as an artifact of this run, with hashes the release job checks
+        id: handover
+        if: success()
+        shell: pwsh
+        env:
+          CHANGE_LOG: ${{ steps.generate_tag.outputs.change_log }}
+          DRY_RUN: ${{ inputs.dry_run }}
         run: |
           $VerbosePreference = 'Continue'
-          write-verbose 'Post VerbosePreference'
-          Write-Verbose "Creating tag v$($env:NEXT_VERSION)"
-          $ver = "v$($env:NEXT_VERSION)"
+          $nuRefs = @(Get-ChildItem -Path (Join-Path -Path (Get-Location) -ChildPath 'LocalRepository') -Recurse -Filter *.nupkg)
+          if($nuRefs.Count -ne 1){ throw "❌ Expected one package in the local repository, found $($nuRefs.Count)" }
+          $handoverPath = Join-Path -Path $env:RUNNER_TEMP -ChildPath 'handover'
+          New-Item -ItemType Directory -Path $handoverPath -Force | Out-Null
+          $package = Copy-Item -Path $nuRefs[0].FullName -Destination $handoverPath -PassThru
+          $changeLogPath = Join-Path -Path $handoverPath -ChildPath 'changelog.md'
+          [IO.File]::WriteAllText($changeLogPath, $env:CHANGE_LOG)
 
-          if($ver -and $ver -ne 'v' -and $ver.length -ge 6)
-          {
-            write-verbose "Tagging Version as: $ver"
-            git tag "$ver"
-            #Checkout did not keep the token, so hand it to this push only, through env rather than the command line
-            $basicAuth = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes("x-access-token:$($env:GITHUB_TOKEN)"))
-            write-output "::add-mask::$basicAuth"
-            $env:GIT_CONFIG_COUNT = '1'
-            $env:GIT_CONFIG_KEY_0 = 'http.https://github.com/.extraheader'
-            $env:GIT_CONFIG_VALUE_0 = "AUTHORIZATION: basic $basicAuth"
-            #On a rerun the tag is already on the remote, on this same commit, so this push changes nothing
-            git push origin "refs/tags/$ver"
-            if($LASTEXITCODE -ne 0){throw "Unable to push tag $ver"}
-          }else{
-            throw 'No Version Tag found'
+          #The manifest and module script hashes for the release notes, from the package, not from build/: the manifest
+          #in the package holds the record of what it was built with, so it is the one that gets released and installed
+          $moduleName = (Import-Clixml moduleForgeConfig.xml).moduleName
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $zip = [IO.Compression.ZipFile]::OpenRead($package.FullName)
+          try{
+            $packageHashes = @{}
+            foreach($file in "$moduleName.psd1", "$moduleName.psm1")
+            {
+              $entry = $zip.GetEntry($file)
+              if(!$entry){ throw "❌ $($package.Name) has no $file" }
+              $stream = $entry.Open()
+              $sha256 = [Security.Cryptography.SHA256]::Create()
+              try{
+                $packageHashes[$file] = [BitConverter]::ToString($sha256.ComputeHash($stream)).Replace('-', '').ToLower()
+              }finally{
+                $sha256.Dispose()
+                $stream.Dispose()
+              }
+            }
+          }finally{
+            $zip.Dispose()
           }
+          $hashes = [ordered]@{
+            module_name = $moduleName
+            commit = git rev-parse HEAD
+            package_name = $package.Name
+            package_sha256 = (Get-FileHash -Path $package.FullName -Algorithm SHA256).Hash.ToLower()
+            changelog_sha256 = (Get-FileHash -Path $changeLogPath -Algorithm SHA256).Hash.ToLower()
+            psd1_sha256 = $packageHashes["$moduleName.psd1"]
+            psm1_sha256 = $packageHashes["$moduleName.psm1"]
+          }
+          $hashes.GetEnumerator() | ForEach-Object { write-verbose "$($_.Key): $($_.Value)"; "$($_.Key)=$($_.Value)" >> $env:GITHUB_OUTPUT }
+          "HANDOVER_PATH=$handoverPath" >> $env:GITHUB_ENV
+          $next = if($env:DRY_RUN -eq 'true'){ 'The test job tests it. This is a dry run, so the release job is skipped. The package is in this run''s artifacts, as release-package, for a day.' }else{ 'The test job checks it against this hash and tests it, and the release job checks it again before it tags, releases and publishes.' }
+          "Handed over $($package.Name), SHA-256 ``$($hashes.package_sha256)``, built from $($hashes.commit). $next`n" >> $env:GITHUB_STEP_SUMMARY
+
+      - name: Upload the package
+        if: success()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-package
+          path: ${{ env.HANDOVER_PATH }}
+          retention-days: 1
+          if-no-files-found: error
+          overwrite: true #A rerun of this job replaces the package an earlier attempt handed over
+
+  test:
+    name: Test
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read #Checkout, for buildTest/, the scripts and BuildDependencies.psd1
+      packages: read #Dependencies from GitHub Packages, if BuildDependencies.psd1 names any
+    env:
+      NEXT_VERSION: ${{ needs.build.outputs.next_version }}
+    steps:
+
+      - name: Checkout repository #The commit that was built, for buildTest/ and the scripts. Nothing is built here
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.build.outputs.commit }}
+          persist-credentials: false #The tests run repository code, so keep the token off disk
+
+      - name: Download the package
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-package
+          path: ${{ runner.temp }}/handover
+
+      - name: Check the package #Against the hash the build job gave, so what's tested is what was built
+        shell: pwsh
+        env:
+          PACKAGE_NAME: ${{ needs.build.outputs.package_name }}
+          PACKAGE_SHA256: ${{ needs.build.outputs.package_sha256 }}
+        run: |
+          $VerbosePreference = 'Continue'
+          $handoverPath = Join-Path -Path $env:RUNNER_TEMP -ChildPath 'handover'
+          $files = @(Get-ChildItem -Path $handoverPath -File -Recurse)
+          write-verbose "Handed over: $($files.Name -join ', ')"
+          $nupkgs = @($files | Where-Object { $_.Extension -eq '.nupkg' })
+          if($nupkgs.Count -ne 1 -or $nupkgs[0].Name -ne $env:PACKAGE_NAME){ throw "❌ Expected one package, $($env:PACKAGE_NAME), but the artifact holds: $($files.Name -join ', ')" }
+          $packageHash = (Get-FileHash -Path $nupkgs[0].FullName -Algorithm SHA256).Hash.ToLower()
+          if($packageHash -ne $env:PACKAGE_SHA256){ throw "❌ $($env:PACKAGE_NAME) has SHA-256 $packageHash, but the build job handed over $($env:PACKAGE_SHA256). Nothing was tested or released" }
+          write-host "✅ $($env:PACKAGE_NAME) is the package the build job handed over"
+          "NUPKG_PATH=$($nupkgs[0].FullName)" >> $env:GITHUB_ENV
+
+      - name: Install the build tools #The bootstrap, as in the build job: Pester and the other build tools, at their pins. Then the repository policy in BuildRepositories.psd1 applies
+        shell: pwsh
+        run: |
+          $VerbosePreference = 'Continue'
+          #Installing runs none of their code. Only the build test does
+          $tools = ./scripts/Install-MFBuildDependencies.ps1 -Bootstrap
+          $tools|Format-Table
+          "PESTER_VERSION=$(($tools | Where-Object Name -eq 'Pester').ModuleVersion)" >> $env:GITHUB_ENV
+
+      - name: Save dependencies #Again, on this machine, and check they are the ones the package's manifest says it was built with
+        shell: pwsh
+        run: |
+          $VerbosePreference = 'Continue'
+          #The build test imports the module, so it needs every module it depends on. Saved as the build job saved them:
+          #each at the version BuildDependencies.psd1 pins, from the repository it names
+          $savePath = Join-Path -Path $env:RUNNER_TEMP -ChildPath 'mfModules'
+          $saved = ./scripts/Install-MFBuildDependencies.ps1 -SavePath $savePath
+          $saved|Format-Table
+          "MF_DEPENDENCY_PATH=$savePath" >> $env:GITHUB_ENV
+          #Each one's content, against the record the build job wrote into the manifest. A module that isn't the one the
+          #package was built with stops the run, such as a newer version in a range, or a file changed in its repository
+          $check = ./scripts/Test-MFDependencyRecord.ps1 -PackagePath $env:NUPKG_PATH -SetupFile (Join-Path -Path $savePath -ChildPath 'mfBuildSetup.json')
+          foreach($warning in $check.Warnings){ write-warning $warning }
+          if(!$check.Recorded){ return }
+          $same = !$check.Problems
+          @(
+            "### $(if($same){ '✅' }else{ '❌' }) Dependencies, against the record in the package's manifest"
+            ''
+            "$($check.Matched) of $($check.Compared) recorded modules are the same here as when the package was built, by the SHA-256 of their content."
+            ''
+            foreach($line in $check.Problems){ "- $line" }
+            foreach($line in $check.Warnings){ "- Build tool: $line" }
+            ''
+          ) -join "`n" >> $env:GITHUB_STEP_SUMMARY
+          if(!$same){ throw "❌ What was saved here isn't what $($env:NEXT_VERSION) was built with. Nothing was released:`n$($check.Problems -join "`n")" }
+
+      - name: Build test #Installs the finished package as a user would, then runs buildTest/ against it, before anything is tagged or released
+        id: build_test
+        if: success()
+        shell: pwsh
+        run: |
+          #The tests run the module and its dependencies, third-party code, which is why this job can only read, and why
+          #the release job runs on another machine. Nothing from the build is here: only the package it handed over
+          $VerbosePreference = 'Continue'
+          #What the module depends on, as saved for this run, ahead of anything else on the runner
+          $env:PSModulePath = "$($env:MF_DEPENDENCY_PATH)$([IO.Path]::PathSeparator)$($env:PSModulePath)"
+          #A local repository holding only that package, so the package tested is the one released
+          $repositoryPath = Join-Path -Path $env:RUNNER_TEMP -ChildPath 'LocalRepository'
+          New-Item -ItemType Directory -Path $repositoryPath -Force | Out-Null
+          Copy-Item -Path $env:NUPKG_PATH -Destination $repositoryPath
+          if(Get-PSResourceRepository -Name LocalTestRepository -ErrorAction SilentlyContinue){ Unregister-PSResourceRepository -Name LocalTestRepository }
+          Register-PSResourceRepository -Name LocalTestRepository -Uri $repositoryPath -Trusted
+          $result = ./scripts/Invoke-MFBuildTest.ps1 -Repository LocalTestRepository -Version $env:NEXT_VERSION -PesterVersion $env:PESTER_VERSION -Output Detailed
+          if($result.Result -eq 'Skipped')
+          {
+            "### ⚠️ Build test skipped`n$($result.Note)`n" >> $env:GITHUB_STEP_SUMMARY
+            return
+          }
+          $passed = $result.Result -eq 'Passed'
+          @(
+            "### $(if($passed){ '✅' }else{ '❌' }) Build test, against the package before release"
+            ''
+            '|Passed|Failed|Skipped|Test files that failed|'
+            '|---|---|---|---|'
+            "|$($result.Passed)|$($result.Failed)|$($result.Skipped)|$($result.FailedContainers)|"
+            ''
+            if($result.Note){ $result.Note; '' }
+            foreach($line in $result.FailedTests){ "- $line" }
+            ''
+          ) -join "`n" >> $env:GITHUB_STEP_SUMMARY
+          if(!$passed){ throw "❌ Build test: $(if($result.Note){ $result.Note }else{ "$($result.Failed) test(s) and $($result.FailedContainers) test file(s) failed" }) against $env:NEXT_VERSION. Nothing was released" }
+
+  release:
+    name: Release
+    needs: [build, test]
+    if: ${{ !inputs.dry_run }} #A dry run stops before anything is tagged, released or published
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write #Creating the tag and the GitHub release
+      packages: write #Publishing to GitHub Packages
+      actions: write #Starting the PSGallery workflow, when the build job decided a stable release goes there
+    env:
+      NEXT_VERSION: ${{ needs.build.outputs.next_version }}
+      COMMIT: ${{ needs.build.outputs.commit }}
+      GH_REPO: ${{ github.repository }} #There's no checkout, so gh is told which repository this is
+    steps:
+
+      - name: Download the package
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-package
+          path: ${{ runner.temp }}/handover
+
+      - name: Check the package #Against the hashes the build job gave, so what's released is what was tested
+        shell: pwsh
+        env:
+          PACKAGE_NAME: ${{ needs.build.outputs.package_name }}
+          PACKAGE_SHA256: ${{ needs.build.outputs.package_sha256 }}
+          CHANGELOG_SHA256: ${{ needs.build.outputs.changelog_sha256 }}
+        run: |
+          $VerbosePreference = 'Continue'
+          $handoverPath = Join-Path -Path $env:RUNNER_TEMP -ChildPath 'handover'
+          $files = @(Get-ChildItem -Path $handoverPath -File -Recurse)
+          write-verbose "Handed over: $($files.Name -join ', ')"
+          $nupkgs = @($files | Where-Object { $_.Extension -eq '.nupkg' })
+          if($nupkgs.Count -ne 1 -or $nupkgs[0].Name -ne $env:PACKAGE_NAME){ throw "❌ Expected one package, $($env:PACKAGE_NAME), but the artifact holds: $($files.Name -join ', ')" }
+          $packageHash = (Get-FileHash -Path $nupkgs[0].FullName -Algorithm SHA256).Hash.ToLower()
+          if($packageHash -ne $env:PACKAGE_SHA256){ throw "❌ $($env:PACKAGE_NAME) has SHA-256 $packageHash, but the build job handed over $($env:PACKAGE_SHA256). Nothing was released" }
+          $changeLogPath = Join-Path -Path $handoverPath -ChildPath 'changelog.md'
+          $changeLogHash = (Get-FileHash -Path $changeLogPath -Algorithm SHA256).Hash.ToLower()
+          if($changeLogHash -ne $env:CHANGELOG_SHA256){ throw "❌ The change log has SHA-256 $changeLogHash, but the build job handed over $($env:CHANGELOG_SHA256). Nothing was released" }
+          write-host "✅ $($env:PACKAGE_NAME) and the change log match what the build job handed over and the test job tested"
+          "NUPKG_PATH=$($nupkgs[0].FullName)" >> $env:GITHUB_ENV
+          "CHANGELOG_PATH=$changeLogPath" >> $env:GITHUB_ENV
+
+      - name: Create new tag #On the commit the build job built, through the API, as nothing is checked out here
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $VerbosePreference = 'Continue'
+          $ver = "v$($env:NEXT_VERSION)"
+          if(!$env:NEXT_VERSION -or $ver.length -lt 6 -or $env:COMMIT -notmatch '^[0-9a-f]{40}$'){ throw "❌ No version or commit from the build job: '$($env:NEXT_VERSION)', '$($env:COMMIT)'" }
+          #On a rerun the tag is already there, on this same commit, so it's left as it is
+          $existing = gh api "repos/$($env:GH_REPO)/git/ref/tags/$ver" --jq '.object.sha' 2>$null
+          if($LASTEXITCODE -eq 0 -and $existing)
+          {
+            if($existing -ne $env:COMMIT){ throw "❌ Tag $ver already exists, on $existing, not on $($env:COMMIT), the commit built" }
+            write-warning "Tag $ver is already on $($env:COMMIT), from an earlier attempt, so it is left as it is"
+            return
+          }
+          write-verbose "Tagging $($env:COMMIT) as $ver"
+          gh api "repos/$($env:GH_REPO)/git/refs" -f "ref=refs/tags/$ver" -f "sha=$($env:COMMIT)" --silent
+          if($LASTEXITCODE -ne 0){ throw "Unable to create tag $ver" }
 
       - name: Create GitHub Release #Push the nupkg and tag as a release
         shell: pwsh
-        if: success() && !inputs.dry_run #A dry run stops before anything is tagged, released or published
         env:
-          NEXT_VERSION: ${{ steps.generate_tag.outputs.next_version }}
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          CHANGE_LOG: ${{ steps.generate_tag.outputs.change_log }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          MODULE_NAME: ${{ needs.build.outputs.module_name }}
+          PSD1_SHA256: ${{ needs.build.outputs.psd1_sha256 }}
+          PSM1_SHA256: ${{ needs.build.outputs.psm1_sha256 }}
         run: |
           $VerbosePreference = 'Continue'
           $ver = "v$($env:NEXT_VERSION)"
@@ -328,62 +780,53 @@ jobs:
             write-warning "Release $ver already exists, so it is left as it is"
             exit 0
           }
-          $releaseName = "Release $($ver)"
-          #Reuse changelog from buildAndRelease step
-          $markdownText = $($env:CHANGE_LOG)
+          $releaseName = if($ver -like '*-*'){ "Prerelease $ver" }else{ "Release $ver" }
+          #The change log the build job worked out, handed over with the package
+          $markdownText = [IO.File]::ReadAllText($env:CHANGELOG_PATH)
           if(!$markdownText){
-            $markdownText = "#Release Version: $ver`n_no changelog provided_`n"
-          }
-          #Get the NuPkg file to send with the release
-          $currentPath = get-location
-          $repositoryPath = join-path -path $currentPath -childPath 'LocalRepository'
-          $nuRef = (get-childItem -path $repositoryPath -recurse -filter *.nupkg).fullname
-          if($nuRef)
-          {
-            write-verbose "Found NUPKG: $nuRef"
-          }else{
-            throw 'No NUPKG found'
+            $markdownText = "# Release $ver`n_no changelog provided_`n"
           }
           write-verbose 'Adding Module and Manifest SHAs to Release Notes for verification'
-          # Load module name from ModuleForge config
-          $moduleName = (Import-Clixml moduleForgeConfig.xml).moduleName
-          # Locate the manifest and module script
-          $psd1Ref = Get-ChildItem -Path build -Filter "$moduleName.psd1" -Recurse | Select-Object -First 1
-          $psm1Ref = Get-ChildItem -Path build -Filter "$moduleName.psm1" -Recurse | Select-Object -First 1
-          # Compute SHA256 hashes
-          $psd1Sha = (Get-FileHash -Path $psd1Ref.FullName -Algorithm SHA256).Hash.ToLower()
-          $psm1Sha = (Get-FileHash -Path $psm1Ref.FullName -Algorithm SHA256).Hash.ToLower()
-          # Append to markdown
-          $markDownText = "$($markDownText)`n### 🔐 SHA256 Checksums`n$("$moduleName").psd1: $psd1Sha `n$("$moduleName").psm1: $psm1Sha"
+          $moduleName = $env:MODULE_NAME
+          $markDownText = "$($markDownText)`n### 🔐 SHA256 Checksums`n$("$moduleName").psd1: $($env:PSD1_SHA256) `n$("$moduleName").psm1: $($env:PSM1_SHA256)"
           # Flag prerelease tags (SemVer prerelease label, e.g. v1.3.0-prev009) so GitHub does not
           # badge them as "Latest"; stable releases are marked latest explicitly.
+          #--verify-tag, as the tag step made it: a release never makes a tag of its own on another commit
           if($ver -like '*-*')
           {
-            gh release create $ver --title $releaseName --notes $markDownText --prerelease
+            gh release create $ver --verify-tag --title $releaseName --notes $markDownText --prerelease
           }else{
-            gh release create $ver --title $releaseName --notes $markDownText --latest
+            gh release create $ver --verify-tag --title $releaseName --notes $markDownText --latest
           }
-          gh release upload $ver $nuRef
+          if($LASTEXITCODE -ne 0){ throw "Unable to create release $ver" }
+          gh release upload $ver $env:NUPKG_PATH
+          if($LASTEXITCODE -ne 0){ throw "Unable to upload $($env:NUPKG_PATH) to release $ver" }
 
       - name: Publish to GitHub Packages #Publish module to GH Packages
         shell: pwsh
-        if: success() && !inputs.dry_run #A dry run stops before anything is tagged, released or published
         env:
-          NEXT_VERSION: ${{ steps.generate_tag.outputs.next_version }}
           REPO_URI: ${{ github.repository_owner }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           $VerbosePreference = 'Continue'
-          $ver = "v$($env:NEXT_VERSION)"
           $repoUri = "https://nuget.pkg.github.com/$($env:REPO_URI)/index.json"
-          $currentPath = get-location
-          $repositoryPath = join-path -path $currentPath -childPath 'LocalRepository'
-          $nuRef = (get-childItem -path $repositoryPath -recurse -filter *.nupkg).fullname
-          if($nuRef)
-          {
-            write-verbose "Found NUPKG: $nuRef"
-          }else{
-            throw 'No NUPKG found'
-          }
+          write-verbose "Found NUPKG: $($env:NUPKG_PATH)"
           #A rerun keeps the package an earlier attempt published
-          dotnet nuget push $nuRef -k $env:GITHUB_TOKEN -s $repoUri --skip-duplicate
+          dotnet nuget push $env:NUPKG_PATH -k $env:GITHUB_TOKEN -s $repoUri --skip-duplicate
+          if($LASTEXITCODE -ne 0){ throw "Unable to publish $($env:NUPKG_PATH) to GitHub Packages" }
+          "### 🚀 Released v$($env:NEXT_VERSION)`nTagged on $($env:COMMIT), released on GitHub and published to GitHub Packages.`n" >> $env:GITHUB_STEP_SUMMARY
+
+      - name: Start the PSGallery publish #When the build job decided this release goes to PSGallery. Only a Promote to Stable does
+        if: needs.build.outputs.psgallery == 'true'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PSGALLERY_WORKFLOW: ${{ needs.build.outputs.psgallery_workflow }}
+          REF: ${{ github.ref_name }}
+        run: |
+          $ver = "v$($env:NEXT_VERSION)"
+          #With the tag, so it publishes this release, whatever is newest by the time it runs. A rerun of this job starts
+          #it again, and PSGallery refuses a version it already has, so nothing is published twice
+          gh workflow run $env:PSGALLERY_WORKFLOW --ref $env:REF -f "tag=$ver"
+          if($LASTEXITCODE -ne 0){ throw "❌ $ver is released, but $($env:PSGALLERY_WORKFLOW) didn't start. Run it by hand, with tag $ver" }
+          "Started $($env:PSGALLERY_WORKFLOW) to publish $ver to PSGallery. Its run is in this repository's Actions.`n" >> $env:GITHUB_STEP_SUMMARY

@@ -1,0 +1,259 @@
+# =============================================================================
+# BETA — OPTIONAL WORKFLOW. ModuleForge releases itself this way, but few other projects have tried it yet
+# Release Handover: decide on the pull request to release, and Build and Release runs when it merges
+# =============================================================================
+#
+# BEFORE ENABLING:
+#   1. Run Add-MFProjectWorkflow -Name ReleaseHandover, which adds this file as releaseHandover.yml
+#   2. Bring Build and Release and scripts/ up to date with Update-MFProjectTemplate, as this needs Build and
+#      Release's handover input, and scripts/Get-ReleaseHandoverDecision.ps1 and scripts/Get-MFCommitSummary.ps1
+#   3. If your default branch isn't main, change the push trigger below to it
+#   4. Consider a CODEOWNERS entry for .github/, so a change to a workflow needs a review: a workflow changed in a
+#      pull request runs its new code when the pull request merges, as any workflow triggered by a push does
+#
+# Only someone with write access counts, so this gives nobody more than running Build and Release by hand.
+# The release label only counts if it's added after the release comment, so one added before, including when
+# the pull request was opened, is removed when the comment is posted. Other labels stay.
+# =============================================================================
+# On a pull request, this posts a release comment. To release when the pull request merges, someone with
+# write access either adds the release label, or reacts to that comment with 🚀, after the comment appears.
+# When it merges, Build and Release runs the Release choice the Commit Summary recommends, worked out again on
+# the merged commit, as a run of its own, so everything after it, such as Build Test and the PSGallery publish, runs as usual.
+# It only ever recommends a prerelease, so Promote to Stable, and PSGallery after it, stay manual.
+#
+# A new commit removes the label and replaces the comment, so the decision is always made after the last commit.
+# Dry runs and other Release choices stay manual, and so does publishing to PSGallery, which can't be undone.
+#
+# Jobs and what they can do:
+#   prepare  on the pull request: removes the label, and replaces the comment.
+#            Only for pull requests from this repository's own branches: on pull_request, a fork's token can't
+#            comment or label, so a fork's pull request is released by hand. Not pull_request_target, which GitHub
+#            blocks on public repositories by default. It checks nothing out: it only calls the GitHub API.
+#   decide   on the merge: reads the label and the reactions, checks who added them, and works out the Release
+#            choice with the merged code. It can only read.
+#   start    starts Build and Release, and says so on the pull request. It runs no repository code.
+# =============================================================================
+name: Release Handover
+
+on:
+  pull_request:
+    types: [opened, reopened, synchronize, ready_for_review]
+  push:
+    branches: [main]
+
+jobs:
+  prepare:
+    #A branch of this repository, as a fork's token is read-only, whatever the job asks for
+    if: github.event_name == 'pull_request' && !github.event.pull_request.draft && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    permissions:
+      pull-requests: write #The release comment
+      issues: write #The release label, which lives on the pull request's issue
+    steps:
+      - name: Replace the release comment
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          HEAD_REF: ${{ github.event.pull_request.head.ref }}
+          ACTION: ${{ github.event.action }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $repo = $env:GH_REPO
+          $pr = $env:PR_NUMBER
+          #The head ref comes from the pull request, so only letters, digits and a few separators go into the comment
+          $branch = $env:HEAD_REF -replace '[^A-Za-z0-9._/-]', ''
+
+          #So the label is there to add. --force leaves an existing one as it is, apart from its colour and description
+          gh label create release --color 1D76DB --description 'Release when merged: Build and Release runs the recommended Release choice' --force | Out-Null
+
+          #A label only counts if it's added after the comment below, so one added before goes, whatever brought this
+          #run: a new commit, a reopen, or a draft made ready. A label left behind wouldn't count, but would look as if it did
+          $removedLabel = $false
+          $label = gh api "repos/$repo/issues/$pr/labels" --jq '.[] | select(.name | ascii_downcase == "release") | .name'
+          if($LASTEXITCODE -ne 0){ throw "Unable to read the labels on pull request #$pr" }
+          if($label)
+          {
+            gh api -X DELETE "repos/$repo/issues/$pr/labels/$label" --silent
+            if($LASTEXITCODE -ne 0){ throw "Unable to remove the $label label" }
+            $removedLabel = $true
+            write-host "Removed the $label label, as it was added before this run ($($env:ACTION))"
+          }
+
+          #Deleting the old comment deletes its reactions, so a 🚀 for an earlier commit can't count
+          $old = @(gh api --paginate "repos/$repo/issues/$pr/comments" --jq '.[] | select(.user.login == "github-actions[bot]" and (.body | contains("<!-- moduleforge:release-handover"))) | .id')
+          #gh prints an error's body to the output too, so check it failed before using what came back
+          if($LASTEXITCODE -ne 0){ throw "Unable to read the comments on pull request #$pr" }
+          foreach($id in @($old | Where-Object { $_ -match '^\d+$' })){ gh api -X DELETE "repos/$repo/issues/comments/$id" --silent }
+          write-host "Removed $($old.Count) earlier release comment(s)"
+
+          $short = $env:HEAD_SHA.Substring(0,7)
+          $body = @(
+            "<!-- moduleforge:release-handover sha=$($env:HEAD_SHA) -->"
+            '### 🚀 Release when merged'
+            ''
+            'To release when this pull request merges, **add the `release` label**, or **react to this comment with 🚀**, now this comment is here. Build and Release then runs the prerelease the Commit Summary recommends, worked out again on the merged commit. Only someone with write access counts.'
+            ''
+            $(if($removedLabel){ "> The ``release`` label was removed, as it was added before this comment. Add it again if this should still be released.`n" })
+            '<details><summary>Checking first, or something else</summary>'
+            ''
+            "- **Dry run:** works from this branch before merging. In Actions, run Build and Release from ``$branch``, with ``dry_run`` ticked. Nothing is tagged, released or published, and the package is in the run's artifacts."
+            '- **Another Release choice**, such as Promote to Stable: run Build and Release by hand after merging, and leave the label off.'
+            '- **PSGallery:** always by hand, as a publish there can''t be undone.'
+            '- A new commit removes the label and replaces this comment, so the decision is always made after the last commit.'
+            '</details>'
+            ''
+            "_For commit ``$short``. Beta._"
+          ) -join "`n"
+          gh api "repos/$repo/issues/$pr/comments" -f "body=$body" --silent
+          write-host "Posted the release comment for $short"
+
+  decide:
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read #Checkout, with the tags the Release choice is worked out from
+      pull-requests: read #The merged pull request and its labels
+      issues: read #Who added the label, and the reactions on the release comment
+    outputs:
+      pr: ${{ steps.decide.outputs.pr }}
+      run: ${{ steps.decide.outputs.run }}
+      option: ${{ steps.decide.outputs.option }}
+      version: ${{ steps.decide.outputs.version }}
+      requested: ${{ steps.decide.outputs.requested }}
+      reason: ${{ steps.decide.outputs.reason }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0 #The tags and history the Release choice is worked out from
+          persist-credentials: false
+
+      - name: Decide whether to release
+        id: decide
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $VerbosePreference = 'Continue'
+          $repo = $env:GH_REPO
+          $sha = git rev-parse HEAD
+          function Write-Decision([string]$Line){ write-host $Line; "$Line`n" >> $env:GITHUB_STEP_SUMMARY }
+          '## 🚀 Release Handover' >> $env:GITHUB_STEP_SUMMARY
+
+          #The pull request this commit merged. A push that isn't a merge has nothing to hand over
+          $pr = gh api "repos/$repo/commits/$sha/pulls" --jq '.[] | tojson' | ForEach-Object { $_ | ConvertFrom-Json } | Where-Object { $_.merged_at -and $_.merge_commit_sha -eq $sha } | Select-Object -First 1
+          if(!$pr){ Write-Decision "$sha didn't merge a pull request, so there's nothing to hand over"; return }
+          "pr=$($pr.number)" >> $env:GITHUB_OUTPUT
+          #What the decision needs, from the API. scripts/Get-ReleaseHandoverDecision.ps1 decides, and its tests cover who counts
+          $pullRequest = [PSCustomObject]@{ Number = $pr.number; HeadSha = $pr.head.sha; MergedAt = [datetime]$pr.merged_at; Labels = @($pr.labels.name) }
+          $labelEvents = @(gh api --paginate "repos/$repo/issues/$($pr.number)/timeline" --jq '.[] | select(.event == "labeled") | tojson' | ForEach-Object { $_ | ConvertFrom-Json } | ForEach-Object { [PSCustomObject]@{ Label = $_.label.name; Login = $_.actor.login; CreatedAt = $_.created_at } })
+          #The workflow's own release comments, with their reactions. Usually one, as each push replaces it
+          $comments = @(gh api --paginate "repos/$repo/issues/$($pr.number)/comments" --jq '.[] | select(.user.login == "github-actions[bot]" and (.body | contains("<!-- moduleforge:release-handover"))) | tojson' | ForEach-Object { $_ | ConvertFrom-Json } | ForEach-Object {
+            $reactions = @(gh api --paginate "repos/$repo/issues/comments/$($_.id)/reactions" --jq '.[] | tojson' | ForEach-Object { $_ | ConvertFrom-Json } | ForEach-Object { [PSCustomObject]@{ Content = $_.content; Login = $_.user.login; CreatedAt = $_.created_at } })
+            [PSCustomObject]@{ Id = $_.id; Author = $_.user.login; Body = $_.body; CreatedAt = $_.created_at; Reactions = $reactions }
+          })
+          #Nothing when the lookup fails, such as for a bot that isn't a collaborator, as gh prints an error's body to the output too
+          $permission = { param($Login) $level = gh api "repos/$repo/collaborators/$([uri]::EscapeDataString($Login))/permission" --jq '.permission' 2>$null; if($LASTEXITCODE -eq 0){ $level } }
+          $decision = ./scripts/Get-ReleaseHandoverDecision.ps1 -PullRequest $pullRequest -LabelEvents $labelEvents -Comments $comments -Permission $permission
+          foreach($note in $decision.Notes){ Write-Decision $note }
+          if(!$decision.Asked){ Write-Decision "Pull request #$($pr.number) has no release label and no 🚀, so nothing is released"; return }
+          if(!$decision.Release)
+          {
+            "reason=Pull request #$($pr.number) asked for a release, but nothing counted, so nothing was released. $($decision.Notes -join ' ')" >> $env:GITHUB_OUTPUT
+            Write-Decision 'No release: nothing counted, for the reasons above'
+            return
+          }
+          $requested = $decision.Requested
+          write-host "Asked for by $requested"
+
+          #The Release choice, worked out with the merged code, as the Commit Summary does: everything since the last stable counts
+          $summary = ./scripts/Get-MFCommitSummary.ps1 -Base 'HEAD~1'
+          $latest = $summary.NextRelease.Latest
+          if($latest){ $sinceLatest = ./scripts/Get-MFCommitSummary.ps1 -Base $latest }else{ $sinceLatest = $summary }
+          $worthReleasing = ($sinceLatest.Counts.Listed + $sinceLatest.Counts.Breaking) -gt 0
+          if(!$worthReleasing)
+          {
+            "reason=Nothing since $(if($latest){ $latest }else{ 'the start' }) goes in the release notes, so nothing was released, although $requested asked for it" >> $env:GITHUB_OUTPUT
+            Write-Decision "No release: nothing since $latest goes in the release notes"
+            return
+          }
+          #Build and Release would stop at its branch check, so say why here rather than start a run that fails. The handover runs it on the branch merged to
+          $allowed = @((Import-Clixml ./moduleForgeConfig.xml).limitReleasesToBranches | Where-Object { $_ })
+          if($allowed -and !@($allowed | Where-Object { $env:GITHUB_REF_NAME -clike $_ }).Count)
+          {
+            "reason=limitReleasesToBranches in moduleForgeConfig.xml allows only $($allowed -join ', '), not $($env:GITHUB_REF_NAME), so nothing was released, although $requested asked for it" >> $env:GITHUB_OUTPUT
+            Write-Decision "No release: limitReleasesToBranches allows only $($allowed -join ', '), not $($env:GITHUB_REF_NAME)"
+            return
+          }
+          #A Build and Release from before ModuleForge 1.6 has no handover input, and GitHub refuses a run given one it doesn't have
+          if(!(Select-String -Path .github/workflows/buildandrelease.yml -Pattern '^\s+handover:\s*$' -Quiet))
+          {
+            "reason=Build and Release has no handover input, so it can't be started from here, although $requested asked for it. Update it with Update-MFProjectTemplate, or run it by hand" >> $env:GITHUB_OUTPUT
+            Write-Decision 'No release: Build and Release has no handover input. Update it with Update-MFProjectTemplate'
+            return
+          }
+          $choice = $summary.NextRelease.Choice
+          #The option text exactly as Build and Release lists it, as its release input only takes one of its own
+          $options = Select-String -Path .github/workflows/buildandrelease.yml -Pattern "^\s+-\s+'(.+)'\s*$" | ForEach-Object { $_.Matches[0].Groups[1].Value -replace "''", "'" }
+          $option = $options | Where-Object { ($_ -split '\(')[0].Trim() -eq $choice } | Select-Object -First 1
+          if(!$option){ throw "❌ Build and Release has no Release choice matching '$choice'" }
+
+          "run=true" >> $env:GITHUB_OUTPUT
+          "option=$option" >> $env:GITHUB_OUTPUT
+          "version=$($summary.NextRelease.Version)" >> $env:GITHUB_OUTPUT
+          "requested=$requested" >> $env:GITHUB_OUTPUT
+          Write-Decision "Release: **$choice**, to v$($summary.NextRelease.Version), for pull request #$($pr.number), asked for by $requested"
+
+  start:
+    needs: decide
+    if: needs.decide.outputs.pr != '' && (needs.decide.outputs.run == 'true' || needs.decide.outputs.reason != '')
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write #Starting Build and Release
+      pull-requests: write #Saying so on the pull request
+      issues: write #Comments on a pull request are issue comments
+    steps:
+      - name: Start Build and Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ needs.decide.outputs.pr }}
+          RUN: ${{ needs.decide.outputs.run }}
+          OPTION: ${{ needs.decide.outputs.option }}
+          VERSION: ${{ needs.decide.outputs.version }}
+          REQUESTED: ${{ needs.decide.outputs.requested }}
+          REF: ${{ github.ref_name }} #The branch merged to, which the push trigger names
+          REASON: ${{ needs.decide.outputs.reason }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $repo = $env:GH_REPO
+          if($env:RUN -ne 'true')
+          {
+            gh api "repos/$repo/issues/$($env:PR_NUMBER)/comments" -f "body=### 🚀 Release Handover`n`n$($env:REASON)." --silent
+            write-host $env:REASON
+            return
+          }
+          #Its own run, rather than a called workflow, so its run name, its summary and the workflows that follow it work as usual.
+          #A dispatch is one of the few things GITHUB_TOKEN may start
+          #Its actor is github-actions, so the run's name says which pull request and who asked
+          $handover = "pull request #$($env:PR_NUMBER), asked for by $($env:REQUESTED)"
+          gh workflow run buildandrelease.yml --ref $env:REF -f "release=$($env:OPTION)" -f "handover=$handover"
+          if($LASTEXITCODE -ne 0){ throw 'Unable to start Build and Release' }
+          #The dispatch doesn't return the run, so look for it by its name, briefly
+          $runUrl = $null
+          for($attempt = 1; $attempt -le 6 -and !$runUrl; $attempt++)
+          {
+            Start-Sleep -Seconds 5
+            $runUrl = gh run list --workflow buildandrelease.yml --event workflow_dispatch --limit 10 --json url,displayTitle --jq '.[] | tojson' | ForEach-Object { $_ | ConvertFrom-Json } | Where-Object { $_.displayTitle.Contains("pull request #$($env:PR_NUMBER),") } | Select-Object -First 1 -ExpandProperty url
+          }
+          $link = if($runUrl){ "[Build and Release run]($runUrl)" }else{ "[Build and Release runs](https://github.com/$repo/actions/workflows/buildandrelease.yml)" }
+          $choiceName = ($env:OPTION -split '\(')[0].Trim()
+          $body = "### 🚀 Release Handover`n`nStarted **$choiceName**, to v$($env:VERSION), as asked for by $($env:REQUESTED): $link."
+          gh api "repos/$repo/issues/$($env:PR_NUMBER)/comments" -f "body=$body" --silent
+          "Started Build and Release: $link`n" >> $env:GITHUB_STEP_SUMMARY
